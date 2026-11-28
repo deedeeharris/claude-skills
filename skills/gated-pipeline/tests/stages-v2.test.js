@@ -937,7 +937,10 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       gpBlocks(p, ['setup', 'cleanup', 'record']);
       assert.match(p, /^Reply file: \S+\/fallback-reply\.json$/m, `${label}: the reviewer writes its own reply to the reply file`);
       assert.doesNotMatch(p, /GP_REPLY|<<'GP_JSON'/, `${label}: no reply is spliced into a shell heredoc`);
-      assert.deepEqual(b.calls.find(x => x.options.label === label).options.schema.required.slice().sort(), ['record_path', 'record_sha256'], `${label}: it returns only the record path and hash`);
+      // Q238: the implementation reviewer also answers its reply's changed list (git's paths, no review text), gated only
+      // when it matches the record's digest; every other reviewer answers only the record path and hash.
+      const keys = label.startsWith('opus review') ? ['changed', 'record_path', 'record_sha256'] : ['record_path', 'record_sha256'];
+      assert.deepEqual(b.calls.find(x => x.options.label === label).options.schema.required.slice().sort(), keys, `${label}: it returns only the record path and hash${keys.length > 2 ? ' and the changed list' : ''}`);
     }
     for (const x of b.calls.filter(x => !/^opus /.test(x.options.label))) {
       assert.ok(!x.prompt.includes(TOK), `${x.options.label}: no other prompt carries the reviewer's reply`);
