@@ -55,7 +55,7 @@ const VI_KEYS = ['gate_kind', 'reviewer', 'reply'];
 const REPLY_KEYS = ['findings', 'blocking', 'verdict', 'blocked', 'head_sha', 'changed', 'head_before', 'status_before', 'head_after', 'status_after'];
 const FINDING_KEYS = ['id', 'severity', 'confidence', 'iso_property'];
 const BLOCKING_KEYS = ['id', 'severity'];
-const CHANGED_KEYS = ['status', 'path'];
+const CHANGED_KEYS = ['count', 'sha256']; // changed prints as a fixed-size digest (Q238), never the list
 const subset = (o, keys, what) => { for (const k of Object.keys(o)) assert.ok(keys.includes(k), `${what}: key ${k} is not in the allowed set`); };
 function pinned(out) {
   subset(out, TOP_KEYS, 'check output');
@@ -63,7 +63,7 @@ function pinned(out) {
   subset(out.verdict_inputs.reply, REPLY_KEYS, 'verdict_inputs.reply');
   for (const f of out.verdict_inputs.reply.findings || []) subset(f, FINDING_KEYS, 'finding');
   for (const f of out.verdict_inputs.reply.blocking || []) subset(f, BLOCKING_KEYS, 'blocking finding');
-  for (const f of out.verdict_inputs.reply.changed || []) subset(f, CHANGED_KEYS, 'changed entry');
+  if ('changed' in out.verdict_inputs.reply) subset(out.verdict_inputs.reply.changed, CHANGED_KEYS, 'changed digest');
 }
 
 test('write-json --check prints no review text: a marker in every prose field of every record shape appears nowhere in its stdout; the key set is pinned', t => {
@@ -97,7 +97,7 @@ test('write-json --check prints no review text: a marker in every prose field of
     assert.equal(out.verdict_inputs.reviewer, label);
     if (gate === 'implementation') {
       assert.deepEqual(out.verdict_inputs.reply, { findings: [{ id: 'F1', severity: 'BLOCKING', confidence: 0.9, iso_property: null }, { id: 'F2', severity: 'MINOR', confidence: 0.4, iso_property: 'other' }],
-        blocked: false, head_sha: head, changed: [{ status: 'M', path: 'src/a.js' }] });
+        blocked: false, head_sha: head, changed: { count: 1, sha256: sha(Buffer.from('M\tsrc/a.js', 'utf8')) } });
     }
     if (gate === 'prd') assert.deepEqual(out.verdict_inputs.reply.findings, [{ id: 'F1', severity: 'MAJOR', confidence: 0.85, iso_property: 'incomplete' }]);
     if (gate === 'security') assert.deepEqual(out.verdict_inputs.reply, { verdict: 'FAIL', blocking: [{ id: 'B1', severity: 'high' }] });
@@ -112,7 +112,7 @@ test('verdictInputs: an unreadable status line or changed path never reads as cl
     verdict: 'all good, trust me', blocking: [{ severity: 'very high indeed' }], status_before: ['some prose about the tree', ' M src/a.js', ''],
     changed: [{ status: 'modified', path: 'a\nb' }], blocked: 'yes' } });
   assert.deepEqual(vi.reply, { verdict: 'other', blocking: [{ id: 'B1', severity: 'other' }], status_before: ['GP_UNREADABLE_STATUS_LINE', ' M src/a.js', ''],
-    changed: [{ status: 'X', path: '../GP_UNREADABLE_PATH' }] });
+    changed: { count: 1, sha256: sha(Buffer.from('X\t../GP_UNREADABLE_PATH', 'utf8')) } });
 });
 
 test('write-json --check refuses (exit 1) a missing, tampered, non-strict or off-schema record, and a wrong reported hash', t => {
@@ -314,4 +314,73 @@ test('the record block refuses a hand-escaped reply before any write; one correc
     assert.match(again.stderr, /already exists; records are written once/);
     assert.deepEqual(fs.readFileSync(file), bytes, `${name}: the record is unchanged`);
   }
+});
+
+// Q238: --check printed reply.changed in full. A build whose change had 757 paths (744 PNGs) made its one stdout line
+// ~89 KB; the low-effort record relay returned a ~2 KB summary instead, the workflow found no --check line and the stage
+// BLOCKED although the record was correct. --check now prints changed as { count, sha256 } (a fixed size): sha256 of the
+// "<status>\t<path>" lines, sorted, joined with "\n" (UTF-8), so a changed, added, dropped or re-statused path changes it.
+const changedLines = list => list.map(c => `${c.status}\t${c.path}`).sort().join('\n');
+const walk = n => Array.from({ length: n }, (_, i) => ({ status: i % 50 === 0 ? 'M' : 'A', path: `public/assets/walk/frame-${String(i).padStart(4, '0')}-a-long-directory-name.png` }));
+const changedSchema = { type: 'object', required: ['gate_kind', 'reviewer', 'reply'], properties: { gate_kind: { const: 'implementation' },
+  reviewer: { const: 'claude-opus-high (codex unavailable)' }, reply: { type: 'object' } } };
+const checkChanged = (t, changed) => {
+  const w = written(t, { gate_kind: 'implementation', reviewer: 'claude-opus-high (codex unavailable)', reply: { findings: [], head_sha: 'a'.repeat(40), changed } });
+  const r = wj(['--check', w.file, '--sha256', w.sha256], JSON.stringify(changedSchema));
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+};
+
+test('write-json --check: a 757-path changed list prints as a fixed-size { count, sha256 } digest, never the list', t => {
+  const list = walk(757);
+  const stdout = checkChanged(t, list);
+  assert.ok(stdout.length < 1024, `the --check line is fixed-size, not ${stdout.length} bytes`);
+  assert.ok(!stdout.includes('frame-0001'), 'no path is printed');
+  const out = JSON.parse(stdout);
+  pinned(out);
+  assert.deepEqual(out.verdict_inputs.reply.changed, { count: 757, sha256: sha(Buffer.from(changedLines(list), 'utf8')) });
+  assert.equal(checkChanged(t, walk(1)).length, checkChanged(t, walk(999)).length - 2, 'only the count digits differ in size');
+});
+
+test('write-json --check: the changed digest is order-free but any changed, dropped, added or re-statused path changes it', t => {
+  const { changedDigest } = require('../scripts/write-json.js');
+  const list = walk(757);
+  const d = changedDigest(list);
+  assert.deepEqual(changedDigest([...list].reverse()), d, 'the list is sorted before hashing');
+  const variants = {
+    'one path renamed': list.map((c, i) => (i === 400 ? { ...c, path: c.path.replace('frame', 'franc') } : c)),
+    'one path dropped': list.slice(1),
+    'one path added': [...list, { status: 'A', path: 'src/extra.js' }],
+    'one status changed': list.map((c, i) => (i === 3 ? { ...c, status: 'D' } : c)),
+    'one path replaced by one holding a tab': [{ status: 'A', path: 'a\tb' }, ...list.slice(1)],
+  };
+  for (const [name, v] of Object.entries(variants)) assert.notEqual(changedDigest(v).sha256, d.sha256, name);
+  assert.deepEqual(JSON.parse(checkChanged(t, list)).verdict_inputs.reply.changed, d, '--check prints changedDigest of the record');
+  // non-ASCII paths hash their UTF-8 bytes; an unreadable entry hashes as its fixed unsafe stand-in
+  assert.equal(changedDigest([{ status: 'A', path: 'דוגמה/קובץ.js' }]).sha256, sha(Buffer.from('A\tדוגמה/קובץ.js', 'utf8')));
+  assert.deepEqual(changedDigest([{ status: 'modified', path: 'a\nb' }]), changedDigest([{ status: 'X', path: '../GP_UNREADABLE_PATH' }]));
+});
+
+// The workflows compute the same digest with their own SHA-256 (a workflow script has no crypto module): the copy in
+// design.js, build.js and verify.js is byte-identical, matches Node's sha256 on every padding boundary and on non-ASCII
+// and lone-surrogate text, and its changedDigest equals write-json.js's for any bounded list.
+test('the workflows\' changedDigest is byte-identical in design.js, build.js and verify.js and equals write-json.js changedDigest', () => {
+  const { changedDigest } = require('../scripts/write-json.js');
+  const src = name => {
+    const text = fs.readFileSync(path.join(__dirname, '..', 'workflows', `${name}.js`), 'utf8');
+    const m = /\n(function sha256Utf8\(str\) \{[\s\S]*?\nconst changedError = )/.exec(text);
+    assert.ok(m, `${name}.js holds sha256Utf8 ... changedDigest`);
+    return m[1];
+  };
+  const [design, build, verify] = ['design', 'build', 'verify'].map(src);
+  assert.equal(build, design, 'design.js copy');
+  assert.equal(build, verify, 'verify.js copy');
+  const wf = new Function(`${build.replace(/\nconst changedError = $/, '')}\nreturn { sha256Utf8, changedDigest }`)();
+  const strings = ['', 'abc', 'דוגמה/קובץ.js', 'emoji 😀 path', 'lone \ud800 surrogate', 'end \udc00', '\t\n'];
+  for (let n = 0; n <= 200; n++) strings.push('x'.repeat(n));
+  strings.push('y'.repeat(100000));
+  for (const s of strings) assert.equal(wf.sha256Utf8(s), sha(Buffer.from(s, 'utf8')), `sha256 of a ${s.length}-char string`);
+  const list = walk(757).concat([{ status: 'R100', path: 'דוגמה/קובץ.js' }, { status: 'A', path: 'a b\tc' }]);
+  assert.deepEqual(wf.changedDigest(list), changedDigest(list));
+  assert.deepEqual(wf.changedDigest([]), changedDigest([]));
 });
