@@ -345,7 +345,7 @@ const FB_RECORD_NOTE = 'Then record your review yourself, once, after cleanup, i
   'record once and atomically and prints { path, sha256 }: never edit the record, and never run the record block again, with one exception: if ' +
   'write-json.js refused with "stdin is not strict JSON" (it then wrote nothing), correct the reply file with the Write tool and run the record ' +
   'block one more time, unchanged. Never retry after it printed { path, sha256 }, after any other refusal, or a second time. Your answer is then ' +
-  'ONLY record_path and record_sha256, exactly the path and sha256 it printed (and, only when your answer\'s schema has changed, changed: the changed ' +
+  'ONLY record_path and record_sha256, exactly the path and sha256 it printed (and, only when your answer\'s schema has a `changed` field, changed: the changed ' +
   'array of your reply, every entry as it is; the workflow matches it to the record); the workflow reads your review from the record. If setup or cleanup ' +
   'failed, or write-json.js refused the record and no retry is left, return blocked=true with the output in note and record_path and record_sha256 null.'
 const FB_ACK = { type: 'object', properties: { record_path: NULLABLE, record_sha256: NULLABLE, blocked: { type: 'boolean' }, note: { type: 'string' } },
@@ -356,8 +356,8 @@ const FB_ACK = { type: 'object', properties: { record_path: NULLABLE, record_sha
 // accepted only when the digest computed here equals the one --check derived from the record on disk (fbReply).
 const fbAck = schema => (schema.properties && schema.properties.changed
   ? { ...FB_ACK, properties: { ...FB_ACK.properties, changed: schema.properties.changed }, required: [...FB_ACK.required, 'changed'] } : FB_ACK)
-// SHA-256 (FIPS 180-4) of a string's UTF-8 bytes (a lone surrogate as U+FFFD, as Node's Buffer.from encodes it): a
-// workflow script has no crypto module.
+// SHA-256 (FIPS 180-4) of a string's UTF-8 bytes: a workflow script has no crypto module. A lone (unpaired) surrogate
+// encodes as U+FFFD (EF BF BD), exactly as Node's Buffer.from(str, 'utf8') in write-json.js changedDigest encodes it.
 function sha256Utf8(str) {
   const b = []
   for (let i = 0; i < str.length; i++) {
@@ -408,7 +408,7 @@ const changedDigest = list => ({ count: list.length, sha256: sha256Utf8(list.map
 const changedError = (digest, list) => {
   if (!digest || typeof digest !== 'object' || !Number.isInteger(digest.count) || !/^[0-9a-f]{64}$/.test(digest.sha256 || '')) return 'the check printed no { count, sha256 } digest of changed'
   if (!Array.isArray(list)) return 'the reviewer answered no changed list'
-  if (!list.every(c => c && typeof c === 'object' && CHANGED_STATUS.test(c.status) && typeof c.path === 'string' && CHANGED_PATH.test(c.path))) return 'the reviewer\'s changed list holds an unreadable entry'
+  if (!list.every(c => c && typeof c === 'object' && typeof c.status === 'string' && CHANGED_STATUS.test(c.status) && typeof c.path === 'string' && CHANGED_PATH.test(c.path))) return 'the reviewer\'s changed list holds an unreadable entry'
   const mine = changedDigest(list)
   return mine.count === digest.count && mine.sha256 === digest.sha256 ? ''
     : `the reviewer's changed list (${mine.count} paths, sha256 ${mine.sha256}) is not the record's (${digest.count} paths, sha256 ${digest.sha256})`
