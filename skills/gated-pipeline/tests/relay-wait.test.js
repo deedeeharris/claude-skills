@@ -139,6 +139,8 @@ const runFolder = (out, kind) => {
 const resultOf = (out, kind) => () => { const d = runFolder(out, kind); return d && path.join(d, 'result.json'); };
 const rawOf = file => () => (fs.existsSync(file) ? file : null);
 const setupHead = t => (t.setup.stdout.match(/^head_sha: ([0-9a-f]{40})$/m) || [])[1];
+// The changed_digest line the real setup block printed (Q240), copied as the codex relay copies it.
+const setupDigest = t => (t.setup.stdout.match(/^changed_digest: (\d+ [0-9a-f]{64})$/m) || [])[1] || null;
 const setupChanged = t => t.setup.stdout.split('\nchanged:\n')[1].trim().split('\n').map(l => ({ status: l.split('\t')[0], path: l.split('\t')[1] }));
 
 const NULLS = { model_verdict: null, outcome: null, unable_to_review: null, validation_outcome: null, run_dir: null, result_sha256: null };
@@ -244,7 +246,7 @@ test('the raw codex exec relays: the hard process timeout fits inside their stat
     run_dir: '/x', result_sha256: digest, codex_available: true, head_sha: sha };
   const b = await run('build', { feature_id: 'f', repo: '/repo', work_branch: 'w', run_dir: '/state/build', review_runner: '/skill/scripts/run-review.js',
     suite_cmd: 'true', security_schema: '/skill/security.schema.json', spec_path: '/state/spec.md' },
-  [{ blocked: false, summary: 's', files_changed: ['app.js'], commit: sha, base_commit: base }, { ...clean, changed: [{ status: 'M', path: 'app.js' }] }, STOP]);
+  [{ blocked: false, summary: 's', files_changed: ['app.js'], commit: sha, base_commit: base }, { ...clean, changed: [{ status: 'M', path: 'app.js' }], changed_digest: require('./helpers/script-stub').relayDigest([{ status: 'M', path: 'app.js' }]) }, STOP]);
   const v = await run('verify', { feature_id: 'f', repo: '/repo', work_branch: 'w', run_dir: '/state/verify', review_runner: '/skill/scripts/run-review.js',
     spec_path: '/state/spec.md', compliance_schema: '/skill/compliance.schema.json', base_commit: base, reviewed_sha: sha, completion_runner: '/skill/scripts/check-completion.js',
     manifest_path: '/state/plan.json', manifest_sha256: digest, build_result_path: '/state/build.json' },
@@ -298,7 +300,7 @@ describe('relay blocks executed against the real runner and the fake codex', { c
       implement: work(fx), 'suite 1': suite(fx),
       'codex review 1': async (prompt) => {
         const t = traces.review = await relay(prompt, env, reviewOut, resultOf(reviewOut, 'implementation'));
-        return { ...reviewReply(t, reviewOut, 'implementation'), head_sha: setupHead(t), changed: setupChanged(t) };
+        return { ...reviewReply(t, reviewOut, 'implementation'), head_sha: setupHead(t), changed: setupChanged(t), changed_digest: setupDigest(t) };
       },
       'codex security 1': async (prompt) => {
         traces.prompt = prompt;
@@ -385,12 +387,12 @@ describe('relay blocks executed against the real runner and the fake codex', { c
     const traces = {};
     const { result } = await run('build', { ...buildArgs(fx), review_fallback: 'opus-high' }, many(responder({
       implement: work(fx), 'suite 1': suite(fx),
-      'codex review 1': async (prompt) => { const t = traces.review = await relay(prompt, envWithout(), '/nonexistent', () => null); return { ...reviewReply(t), head_sha: '', changed: [] }; },
+      'codex review 1': async (prompt) => { const t = traces.review = await relay(prompt, envWithout(), '/nonexistent', () => null); return { ...reviewReply(t), head_sha: '', changed: [], changed_digest: '' }; },
       'opus review 1 (codex unavailable)': async (prompt) => {
         const b = gpBlocks(prompt, ['setup', 'cleanup']);
         const setup = await bash(b.setup, envWithout());
         traces.reviewFb = { setup };
-        const reply = { findings: [], head_sha: setupHead({ setup }), changed: setupChanged({ setup }) };
+        const reply = { findings: [], head_sha: setupHead({ setup }), changed: setupChanged({ setup }), changed_digest: setupDigest({ setup }) };
         assert.equal(fs.readFileSync(path.join(fx.runDir, 'review-1-opus', 'wt', 'new.js'), 'utf8'), 'module.exports = 3;\n', 'the fallback checkout holds the change');
         traces.reviewFb.cleanup = await bash(b.cleanup, envWithout());
         return reply;
@@ -446,7 +448,7 @@ describe('relay blocks executed against the real runner and the fake codex', { c
     const traces = {};
     const b = await run('build', buildArgs(fx), many(responder({
       implement: work(fx),
-      'codex review 1': async (prompt) => { const t = traces.build = await relay(prompt, env, path.join(fx.runDir, 'review-1'), () => null); return { ...reviewReply(t), head_sha: '', changed: [] }; },
+      'codex review 1': async (prompt) => { const t = traces.build = await relay(prompt, env, path.join(fx.runDir, 'review-1'), () => null); return { ...reviewReply(t), head_sha: '', changed: [], changed_digest: '' }; },
     })));
     assert.equal(b.result.status, 'BLOCKED');
     assert.equal(b.result.stage, 'review');
@@ -474,7 +476,7 @@ describe('relay blocks executed against the real runner and the fake codex', { c
       'codex review 1': async (prompt) => {
         const out = path.join(fx.runDir, 'review-1');
         const t = await relay(prompt, env, out, resultOf(out, 'implementation'));
-        return { ...reviewReply(t, out, 'implementation'), head_sha: setupHead(t), changed: setupChanged(t) };
+        return { ...reviewReply(t, out, 'implementation'), head_sha: setupHead(t), changed: setupChanged(t), changed_digest: setupDigest(t) };
       },
       'codex security 1': async (prompt) => { const t = traces.sec = await relay(prompt, env, path.join(fx.runDir, 'security-1'), () => null); return rawReply(t); },
     })));
@@ -537,7 +539,7 @@ describe('relay blocks executed against the real runner and the fake codex', { c
         t.cleanup = await bash(b.cleanup, env);
         t.cleanupSeconds = (Date.now() - c0) / 1000;
         t.fakeAfterCleanup = alive(t.fakePid);
-        return { ...reviewReply(t), head_sha: setupHead(t), changed: setupChanged(t) };
+        return { ...reviewReply(t), head_sha: setupHead(t), changed: setupChanged(t), changed_digest: setupDigest(t) };
       },
     })));
     const t = traces.t;

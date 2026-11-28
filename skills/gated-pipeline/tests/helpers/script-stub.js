@@ -58,7 +58,16 @@ function fallbackRecord(prompt, reply, { cwd, env } = {}) {
   const r = spawnSync('bash', ['-c', m[1]], { cwd, env: env || cleanEnv(), encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`the fallback record block exited ${r.status}: ${r.stdout}${r.stderr}`);
   const w = JSON.parse(r.stdout.trim().split('\n').pop());
-  return { record_path: w.path, record_sha256: w.sha256 };
+  // A reply that carries changed is answered with that list too (fbAck): the workflow matches it to the record's digest.
+  return { record_path: w.path, record_sha256: w.sha256, ...(reply && Array.isArray(reply.changed) ? { changed: reply.changed } : {}) };
 }
 
-module.exports = { gpExecBlocks, runBlocks, scriptStep, fallbackRecord, MOCKED };
+// The changed_digest a codex review relay copies from setup (Q240), for a mocked relay reply that carries changed: the
+// same "<count> <sha256>" write-json.js changedDigest computes. Tests that run the real setup block use its own line.
+function relayDigest(list) {
+  const { changedDigest } = require('../../scripts/write-json.js');
+  const d = changedDigest(list);
+  return `${d.count} ${d.sha256}`;
+}
+
+module.exports = { gpExecBlocks, runBlocks, scriptStep, fallbackRecord, relayDigest, MOCKED };

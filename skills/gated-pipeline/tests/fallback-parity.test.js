@@ -193,7 +193,9 @@ const UNAVAILABLE = { verdict: 'ERROR', verdict_reasons: [], findings: [], model
 const STOP = { blocked: true, blocked_reason: 'the parity test stops after the first revise/fix prompt', summary: 'stopped', path: '', files_changed: [], commit: '' };
 const freeze = { blocked: false, spec_sha256: 'd'.repeat(64), manifest_sha256: digest };
 const work = { blocked: false, summary: 'done', files_changed: ['app.js'], commit: sha, base_commit: base };
-const changed = { head_sha: sha, changed: [{ status: 'M', path: 'app.js' }] };
+// The Opus reviewer (contract 1) and the codex relay both copy setup's changed_digest line with the list (Q240-Q242).
+const changed = { head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: require('./helpers/script-stub').relayDigest([{ status: 'M', path: 'app.js' }]) };
+const codexChanged = changed;
 const suitePass = { passed: true, counts: '3 passed', failures: [], completed: true, other_failures: [], log_path: '/state/build/suite-1.txt', log_sha256: digest, ...pinned };
 const preflight = { passed: true, manifest_sha256: digest, spec_sha256: 'd'.repeat(64), reviewed_sha: sha };
 const proofs = { blocked: false, ledger_path: '/state/verify/acceptance-ledger.json', ...pinned };
@@ -230,7 +232,7 @@ async function stage(name, kind, side, reply, opts = {}) {
   if (name === 'build') {
     const table = {
       implement: work, 'codex security 1': { verdict: 'PASS', blocking: [], codex_available: true }, 'suite 1': suitePass, 'fix 1': STOP,
-      'codex review 1': side === 'codex' ? { ...reply, ...changed } : { ...UNAVAILABLE, head_sha: '', changed: [] },
+      'codex review 1': side === 'codex' ? { ...reply, ...codexChanged } : { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' },
       'opus review 1 (codex unavailable)': { ...reply, ...changed },
     };
     const { result, calls } = await run('build', buildArgs, many(responder(table)), opts);
@@ -294,7 +296,7 @@ test('before (c186e5f): a lone non-ISO design MAJOR 0.9 from the Opus fallback p
 
 test('before (c186e5f): a 0.6 build MAJOR from the Opus fallback was BLOCKED as NEEDS_HUMAN', async () => {
   const { result } = await run('build', buildArgs,
-    [work, { ...unavailableV1, head_sha: '', changed: [] }, { findings: [{ severity: 'MAJOR', confidence: 0.6, iso_property: null, title: 'maybe' }], ...changed }],
+    [work, { ...unavailableV1, head_sha: '', changed: [], changed_digest: '' }, { findings: [{ severity: 'MAJOR', confidence: 0.6, iso_property: null, title: 'maybe' }], ...changed }],
     { source: sourceAt(BASE_REV, 'build') });
   assert.equal(result.status, 'BLOCKED');
   assert.equal(result.review.verdict, 'NEEDS_HUMAN');
@@ -353,8 +355,8 @@ test('computeTriggers/computeVerdict in scripts/lib/gate-rule.js are byte-identi
 // --- security has no parity row: the critical/high filter is the model's on both paths ------
 test('security: the codex and fallback prompts carry the same task text and "ONLY the critical/high findings as blocking"', async () => {
   const sec = { 'codex security 1': { verdict: 'PASS', blocking: [], codex_available: true }, 'suite 1': suitePass, implement: work };
-  const viaCodex = await run('build', buildArgs, many(responder({ ...sec, 'codex review 1': { ...CLEAN, ...changed } })));
-  const viaOpus = await run('build', buildArgs, many(responder({ ...sec, 'codex review 1': { ...UNAVAILABLE, head_sha: '', changed: [] },
+  const viaCodex = await run('build', buildArgs, many(responder({ ...sec, 'codex review 1': { ...CLEAN, ...codexChanged } })));
+  const viaOpus = await run('build', buildArgs, many(responder({ ...sec, 'codex review 1': { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' },
     'opus review 1 (codex unavailable)': { findings: [], ...changed }, 'codex security 1': { verdict: 'ERROR', blocking: [], codex_available: false },
     'opus security 1 (codex unavailable)': { verdict: 'PASS', blocking: [] } })));
   assert.equal(viaCodex.result.status, 'PASS');

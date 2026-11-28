@@ -353,10 +353,86 @@ const FB_RECORD_NOTE = 'Then record your review yourself, once, after cleanup, i
   'record once and atomically and prints { path, sha256 }: never edit the record, and never run the record block again, with one exception: if ' +
   'write-json.js refused with "stdin is not strict JSON" (it then wrote nothing), correct the reply file with the Write tool and run the record ' +
   'block one more time, unchanged. Never retry after it printed { path, sha256 }, after any other refusal, or a second time. Your answer is then ' +
-  'ONLY record_path and record_sha256, exactly the path and sha256 it printed; the workflow reads your review from the record. If setup or cleanup ' +
+  'ONLY record_path and record_sha256, exactly the path and sha256 it printed (and, only when your answer\'s schema has a `changed` field, changed: the changed ' +
+  'array of your reply, every entry as it is, and changed_digest: the two values after "changed_digest: " on the line setup printed; the workflow ' +
+  'matches the list to the record and to git); the workflow reads your review from the record. If setup or cleanup ' +
   'failed, or write-json.js refused the record and no retry is left, return blocked=true with the output in note and record_path and record_sha256 null.'
 const FB_ACK = { type: 'object', properties: { record_path: NULLABLE, record_sha256: NULLABLE, blocked: { type: 'boolean' }, note: { type: 'string' } },
   required: ['record_path', 'record_sha256'] }
+// A reply with a changed list (build's implementation review) is answered with that list too. --check prints changed only
+// as { count, sha256 } (write-json.js changedDigest; Q238: a 757-path list made its line ~89 KB and the low-effort relay
+// returned a summary, so the stage BLOCKED on a correct record), so the list the workflow gates is the reviewer's answer,
+// accepted only when the digest computed here equals the one --check derived from the record on disk (fbReply).
+// Q241: it also answers setup's changed_digest line, and fbReply gates the list against git's digest too, not only
+// against the record's (a reviewer that shortened its reply and its answer the same way passed the record check alone).
+const fbAck = schema => (schema.properties && schema.properties.changed
+  ? { ...FB_ACK, properties: { ...FB_ACK.properties, changed: schema.properties.changed, changed_digest: { type: 'string' } }, required: [...FB_ACK.required, 'changed', 'changed_digest'] } : FB_ACK)
+// SHA-256 (FIPS 180-4) of a string's UTF-8 bytes: a workflow script has no crypto module. A lone (unpaired) surrogate
+// encodes as U+FFFD (EF BF BD), exactly as Node's Buffer.from(str, 'utf8') in write-json.js changedDigest encodes it.
+function sha256Utf8(str) {
+  const b = []
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length && (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00) c = 0x10000 + ((c - 0xd800) << 10) + (str.charCodeAt(++i) - 0xdc00)
+    else if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd
+    if (c < 0x80) b.push(c)
+    else if (c < 0x800) b.push(0xc0 | (c >> 6), 0x80 | (c & 63))
+    else if (c < 0x10000) b.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
+    else b.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
+  }
+  const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+  const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+  const bits = b.length * 8
+  b.push(0x80)
+  while (b.length % 64 !== 56) b.push(0)
+  for (let s = 56; s >= 0; s -= 8) b.push(s >= 32 ? Math.floor(bits / 2 ** s) & 255 : (bits >>> s) & 255)
+  const r = (x, n) => (x >>> n) | (x << (32 - n))
+  const w = new Array(64)
+  for (let o = 0; o < b.length; o += 64) {
+    for (let t = 0; t < 16; t++) w[t] = (b[o + 4 * t] << 24) | (b[o + 4 * t + 1] << 16) | (b[o + 4 * t + 2] << 8) | b[o + 4 * t + 3]
+    for (let t = 16; t < 64; t++) {
+      const s0 = r(w[t - 15], 7) ^ r(w[t - 15], 18) ^ (w[t - 15] >>> 3)
+      const s1 = r(w[t - 2], 17) ^ r(w[t - 2], 19) ^ (w[t - 2] >>> 10)
+      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0
+    }
+    let [a, bb, c, d, e, f, g, h] = H
+    for (let t = 0; t < 64; t++) {
+      const t1 = (h + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ (~e & g)) + K[t] + w[t]) | 0
+      const t2 = ((r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c))) | 0
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = bb; bb = a; a = (t1 + t2) | 0
+    }
+    H[0] = (H[0] + a) | 0; H[1] = (H[1] + bb) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0
+    H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0
+  }
+  return H.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('')
+}
+// The digest write-json.js --check prints for a changed list, of a list whose every entry is already bounded (a status
+// token and a one-line path; changedError refuses any other): "<status>\t<path>" lines, sorted, joined with "\n".
+const CHANGED_STATUS = /^[A-Z][0-9]{0,3}$/
+const CHANGED_PATH = /^[^\r\n]{1,4096}$/
+const changedDigest = list => ({ count: list.length, sha256: sha256Utf8(list.map(c => `${c.status}\t${c.path}`).sort().join('\n')) })
+// The changed_digest a relay or reviewer copied from setup's "changed_digest: <count> <sha256>" line (Q240, Q241): the
+// two values, or the whole line copied with its "changed_digest:" prefix; anything else (missing, empty, a short or
+// uppercase sha256) is null. Trust model: like head_sha, the digest reaches the workflow as the agent's copy of a line a
+// deterministic setup printed. It catches a list that was truncated, padded or mis-copied, which is the failure seen;
+// it does not stop an agent that deliberately recomputes the digest of a list it altered.
+const parseChangedDigest = v => {
+  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof v === 'string' ? v.trim().replace(/^changed_digest:[ \t]?/, '') : '')
+  return m ? { count: Number(m[1]), sha256: m[2] } : null
+}
+const changedError = (digest, list) => {
+  if (!digest || typeof digest !== 'object' || !Number.isInteger(digest.count) || !/^[0-9a-f]{64}$/.test(digest.sha256 || '')) return 'the check printed no { count, sha256 } digest of changed'
+  if (!Array.isArray(list)) return 'the reviewer answered no changed list'
+  if (!list.every(c => c && typeof c === 'object' && typeof c.status === 'string' && CHANGED_STATUS.test(c.status) && typeof c.path === 'string' && CHANGED_PATH.test(c.path))) return 'the reviewer\'s changed list holds an unreadable entry'
+  const mine = changedDigest(list)
+  return mine.count === digest.count && mine.sha256 === digest.sha256 ? ''
+    : `the reviewer's changed list (${mine.count} paths, sha256 ${mine.sha256}) is not the record's (${digest.count} paths, sha256 ${digest.sha256})`
+}
 const fbRecordSchema = (gate, schema) => ({ type: 'object', additionalProperties: false, required: ['gate_kind', 'reviewer', 'reply'],
   properties: { gate_kind: { const: gate }, reviewer: { const: OPUS_LABEL }, reply: schema } })
 // The reviewer writes only the reply file (Write tool, no shell quoting); the record block wraps it in the fixed
@@ -380,13 +456,22 @@ const fbChecked = (docs, file, ack, gate) => docs.find(o => o && samePath(o.path
   o.verdict_inputs.gate_kind === gate && o.verdict_inputs.reviewer === OPUS_LABEL && o.verdict_inputs.reply && typeof o.verdict_inputs.reply === 'object' && !Array.isArray(o.verdict_inputs.reply))
 // The reply the workflow gates: the checked record's verdict inputs, plus the record's path and sha256, which results
 // carry in place of finding text.
-const fbReply = (w, file) => {
+// A record with a changed digest gates the reviewer's own list (ack.changed) only when its digest matches; else blocked.
+const fbReply = (w, file, ack) => {
   const r = { ...w.verdict_inputs.reply, record_path: file, record_sha256: w.sha256 }
-  return r.blocked === true ? { ...r, reason: `the fallback reviewer reported blocked; its note is in ${file}` } : r
+  if (r.blocked === true) return { ...r, reason: `the fallback reviewer reported blocked; its note is in ${file}` }
+  if (!('changed' in r)) return r
+  const bad = changedError(r.changed, ack && ack.changed)
+  if (bad) return { blocked: true, reason: `the fallback review record ${file} did not check: ${bad}` }
+  const git = parseChangedDigest(ack.changed_digest)
+  if (!git) return { blocked: true, reason: `the fallback reviewer answered no changed_digest (a count and a sha256) from setup for ${file}; got ${JSON.stringify(ack.changed_digest)}` }
+  const vsGit = changedError(git, ack.changed)
+  return vsGit ? { blocked: true, reason: `the fallback reviewer's changed list is not git's (setup changed_digest ${git.count} ${git.sha256}): ${vsGit}` }
+    : { ...r, changed: ack.changed.map(c => ({ status: c.status, path: c.path })) }
 }
 // --- end of the review relay block
 // The review relay copies result.json field by field, plus the head it pinned and git's list of changed paths.
-const RELAY = RELAY_REVIEW({ head_sha: HEAD_SHA, changed: CHANGED })
+const RELAY = RELAY_REVIEW({ head_sha: HEAD_SHA, changed: CHANGED, changed_digest: { type: 'string' } })
 // Only "codex not available" may fall back, and only when the repo opted in; a capped codex still stops (ERROR -> BLOCKED).
 // Every review step is recorded, so an earlier Opus fallback round stays visible after a later codex PASS.
 const reviewers = []
@@ -568,7 +653,7 @@ async function recordFallback({ step, round, dir, ack, inputs, schema, ph, label
   const w = r && !r.blocked && r.exit_code === 0 ? fbChecked(jsonLines(r.stdout), file, ack, step) : null
   const inSha = r && inputs ? shaOf(r.stdout, dir + '/inputs.json') : null
   if (!w || (inputs && !HEX64.test(inSha || ''))) return { reply: { blocked: true, reason: `the fallback ${step} review record ${file} did not check: ${r ? r.stdout : 'no reply'}` } }
-  return { reply: fbReply(w, file), entry: { step, round, reviewer: OPUS_LABEL, review_dir: dir,
+  return { reply: fbReply(w, file, ack), entry: { step, round, reviewer: OPUS_LABEL, review_dir: dir,
     ...(inputs ? { inputs_path: dir + '/inputs.json', inputs_sha256: inSha, fallback_review_path: file, fallback_review_sha256: w.sha256 } : { raw_path: file, raw_sha256: w.sha256 }) } }
 }
 // rawName: the raw codex file of a security/compliance step; without it the step is an implementation review (result.json).
@@ -772,8 +857,36 @@ function scopePrep(dir) {
     `git -C ${q(A.repo)} diff --binary --no-renames ${base} "$H" > ${q(dir + '/change.patch')}`,
     `git -C ${q(A.repo)} worktree add --detach ${q(dir + '/wt')} ${base}`,
     `git -C ${q(dir + '/wt')} apply --index ${q(dir + '/change.patch')}`,
+    `git -C ${q(A.repo)} diff --name-status --no-renames ${base} "$H" | ${CHANGED_DIGEST_CMD}`,
     'echo "changed:"', `git -C ${q(A.repo)} diff --name-status --no-renames ${base} "$H"`,
   ].join('\n')
+}
+// Q240: the digest of git's changed list, printed by setup before the list (the list stays the last thing setup prints):
+// changed_digest: <count> <sha256 of the "<status>\t<path>" lines, sorted in JavaScript string order, joined with "\n",
+// UTF-8>, the same digest write-json.js changedDigest and changedDigest above compute. The codex relay copies it with the
+// list, and codexChanged gates the relayed list against it, so a shortened, padded or altered list BLOCKS instead of
+// under-reporting files/deleted to E_SCOPE. node, never sort(1): the order must be JavaScript's, whatever the locale.
+const CHANGED_DIGEST_CMD = `node -e 'const l=require("fs").readFileSync(0,"utf8").split("\\n").filter(x=>x!=="");` +
+  `process.stdout.write("changed_digest: "+l.length+" "+require("crypto").createHash("sha256").update(l.sort().join("\\n"),"utf8").digest("hex")+"\\n")'`
+const digestNote = 'Also report changed_digest: exactly the two values after "changed_digest: " on the line setup printed (a count and a 64-hex sha256, ' +
+  'separated by one space). Report changed in full, every line after changed:, never shortened or summarised: the workflow checks the list against that digest.\n'
+// The codex reply's changed list, accepted only when it matches the changed_digest line setup printed (Q240).
+const codexChanged = reply => {
+  if (!reply || reply.blocked) return reply
+  const d = parseChangedDigest(reply.changed_digest)
+  if (!d) return gateBlocked(reply, `relay inconsistency: no changed_digest (a count and a sha256) for the changed list; got ${JSON.stringify(reply.changed_digest)}`)
+  const bad = changedError(d, reply.changed)
+  return bad ? gateBlocked(reply, `relay inconsistency: the relayed changed list is not git's (changed_digest ${d.count} ${d.sha256}): ${bad.replace("the reviewer's", 'the relayed')}`) : reply
+}
+// Contract 1 (Q242): the Opus fallback answers its reply directly (no record step), so its reply also carries setup's
+// changed_digest line and v1Changed gates its changed list against it, as codexChanged does for the codex relay.
+const V1_OPUS_REVIEW = schema => ({ ...schema, properties: { ...schema.properties, changed_digest: { type: 'string' } }, required: [...schema.required, 'changed_digest'] })
+const v1Changed = reply => {
+  if (!reply || reply.blocked) return reply
+  const d = parseChangedDigest(reply.changed_digest)
+  if (!d) return { ...reply, blocked: true, reason: `the fallback reviewer answered no changed_digest (a count and a sha256) from setup; got ${JSON.stringify(reply.changed_digest)}` }
+  const bad = changedError(d, reply.changed)
+  return bad ? { ...reply, blocked: true, reason: `the fallback reviewer's changed list is not git's (setup changed_digest ${d.count} ${d.sha256}): ${bad}` } : reply
 }
 const scopeNote = dir => 'Report head_sha (the head_sha: line setup printed; it pins the head, and every later step uses it, never HEAD) and changed ' +
   `(every line setup printed after changed:, a status letter and a repo-relative path). The checkout ${dir}/wt holds the whole change ${base}..head_sha as uncommitted edits.\n`
@@ -785,22 +898,22 @@ async function review(round) {
     `${A.codex_model ? ` --model ${q(A.codex_model)}` : ''} --effort ${A.codex_effort || 'high'} --timeout-seconds ${TIMEOUT_S}`
   const schema = PARITY_SCHEMA({ head_sha: HEAD_SHA, changed: CHANGED })
   let rec = null
-  const res = await reviewed(`review ${round}`, r => gateCodex('implementation', r), () => agent(
+  const res = await reviewed(`review ${round}`, r => codexChanged(gateCodex('implementation', r)), () => agent(
     `Run an independent codex implementation review of the CHANGE and report its verdict. Do not review the code yourself.\n` +
     relaySteps({ setup: ['set -e', gpProbe(true), gpFresh(out), scopePrep(out)].join('\n'), start: gpStart(cmd, out),
       poll: gpPoll(`${q(out)}/implementation-*/result.json`), cleanup: [gpStop(out), gpUnwt(out + '/wt'), gpList(out, 'implementation')].join('\n'),
       minutes: Math.ceil(TIMEOUT_S * 6 / 60) + 5 }) +
-    `${scopeNote(out)}${relayRead(out, 'implementation')}\n- ${RULES}`,
+    `${scopeNote(out)}${digestNote}${relayRead(out, 'implementation')}\n- ${RULES}`,
     { label: `codex review ${round}`, phase: 'Review', schema: RELAY, effort: 'low' }),
   () => agent(
     `${opusRole(`are the independent implementation reviewer of the CHANGE`)} ` +
     `Do not change the work branch.\n${fallbackSteps(['set -e', gpFresh(fb), scopePrep(fb), ...fbInputs(fb)].join('\n'), [gpUnwt(fb + '/wt'), gpList(fb)].join('\n'),
-      C2 ? fbRecord(WRITE_JSON, fb + '/fallback-review.json', 'implementation', schema) : null)}${scopeNote(fb)}` +
+      C2 ? fbRecord(WRITE_JSON, fb + '/fallback-review.json', 'implementation', schema) : null)}${scopeNote(fb)}${digestNote}` +
     `Review the change as it stands in that checkout (git -C ${q(fb + '/wt')} diff --cached is the whole change ${base}..head_sha; read any other file there for context) for correctness bugs, ` +
     `missing or broken acceptance behaviour from ${target}, and unsafe code. Report findings ONLY in that change. ` +
     `${parityNote('implementation')}${chargeText}\n- ${RULES}`,
-    { label: `opus review ${round} (${OPUS_TAG})`, phase: 'Review', schema: C2 ? FB_ACK : schema, model: 'opus', effort: 'high' }).then(async f => {
-    if (!C2) return gateFallback('implementation', f)
+    { label: `opus review ${round} (${OPUS_TAG})`, phase: 'Review', schema: C2 ? fbAck(schema) : V1_OPUS_REVIEW(schema), model: 'opus', effort: 'high' }).then(async f => {
+    if (!C2) return gateFallback('implementation', v1Changed(f))
     const rd = await recordFallback({ step: 'implementation', round, dir: fb, ack: f, inputs: true, schema, ph: 'Review', label: `review ${round}` })
     rec = rd.entry || null
     return gateFallback('implementation', rd.reply)

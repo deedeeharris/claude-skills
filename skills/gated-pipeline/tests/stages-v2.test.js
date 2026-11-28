@@ -15,7 +15,7 @@ const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { test, describe, after } = require('node:test');
 const { run, gpBlocks, pollLimit, STOP } = require('./helpers/run-workflow');
-const { scriptStep, gpExecBlocks, fallbackRecord } = require('./helpers/script-stub');
+const { scriptStep, gpExecBlocks, fallbackRecord, relayDigest } = require('./helpers/script-stub');
 const { makeRepo, baseFeature, cleanEnv, sha256, clone, IMPL_FILES, SCRIPTS, FALLBACK_REVIEWER } = require('./helpers/v2-repo');
 const { gitEnv } = require('./helpers/git-env.js');
 
@@ -88,8 +88,18 @@ const landArgs = (c, b, v, extra = {}) => ({
 // ---- scripted model steps -------------------------------------------------------------------------------------------
 // A codex implementation review: the runner's result.json (synthetic, written where the relay reads it) and the
 // relay's field projection of it (design section 9), plus the head and git's changed list the relay's setup printed.
+// The changed_digest the codex relay copies (Q240): the digest line of the prompt's real setup block, run here.
+const setupDigest = prompt => {
+  const setup = (/```gp-exec setup\n([\s\S]*?)\n```/.exec(prompt) || [])[1] || '';
+  const h = (/^H=\$\(.*\)$/m.exec(setup) || [])[0];
+  const line = (/^.*changed_digest:.*$/m.exec(setup) || [])[0];
+  if (!h || !line) return null;
+  const r = spawnSync('bash', ['-c', `set -e\n${h}\n${line}`], { encoding: 'utf8', env: cleanEnv() });
+  assert.equal(r.status, 0, r.stderr);
+  return (/^changed_digest: (\d+ [0-9a-f]{64})$/m.exec(r.stdout) || [])[1] || null;
+};
 function codexReview(c, out, n, findings = []) {
-  return () => {
+  return (prompt) => {
     const big = findings.filter(f => f.severity === 'BLOCKING' || f.severity === 'MAJOR');
     const verdict = big.length ? 'FAIL' : 'PASS';
     const dir = path.join(out, `implementation-20260101T00000${n}000Z-${n}`);
@@ -104,7 +114,7 @@ function codexReview(c, out, n, findings = []) {
       run_dir: dir, result_sha256: sha256(fs.readFileSync(file)), codex_available: true,
       findings: result.findings.map(f => ({ id: f.id, severity: f.severity, confidence: f.confidence, iso_property: f.iso_property, validation_status: f.validation.status,
         claim: f.claim, evidence: f.evidence, location: f.location })),
-      head_sha: head(c), changed: changedOf(c),
+      head_sha: head(c), changed: changedOf(c), changed_digest: setupDigest(prompt),
     };
   };
 }
@@ -148,8 +158,11 @@ function opus(reply, extra = {}) {
     assert.equal(cleanup.status, 0, 'fallback cleanup: ' + cleanup.stderr);
     const headSha = (setup.stdout.match(/^head_sha: ([0-9a-f]{40})$/m) || [])[1];
     const changed = setup.stdout.includes('\nchanged:\n') ? setup.stdout.split('\nchanged:\n')[1].trim().split('\n').map(l => ({ status: l.split('\t')[0], path: l.split('\t')[1] })) : undefined;
-    const value = typeof reply === 'function' ? reply({ headSha, changed }) : reply;
-    return hasRecord(prompt) ? { ...fallbackRecord(prompt, value), ...extra } : value;
+    const changedDigest = (setup.stdout.match(/^changed_digest: (\d+ [0-9a-f]{64})$/m) || [])[1];
+    const value = typeof reply === 'function' ? reply({ headSha, changed, changedDigest }) : reply;
+    // Q241: an implementation reviewer also answers setup's changed_digest line, copied as printed.
+    const ack = hasRecord(prompt) ? fallbackRecord(prompt, value) : null;
+    return ack ? { ...ack, ...(ack.changed ? { changed_digest: changedDigest } : {}), ...extra } : value;
   };
 }
 function implement(c, files = IMPL_FILES) {
@@ -172,7 +185,7 @@ async function buildV2(c, opts = {}) {
     'test-first red': opts.red || stub(),
     'suite 1': opts.suite || suiteStep(), 'suite 2': suiteStep(),
     ...(opts.fallback ? {
-      'codex review 1': { ...UNAVAILABLE, head_sha: '', changed: [] }, 'codex review 2': { ...UNAVAILABLE, head_sha: '', changed: [] },
+      'codex review 1': { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' }, 'codex review 2': { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' },
       'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed })), 'record opus review 1': stub(),
       'codex security 1': { verdict: 'ERROR', blocking: [], codex_available: false, raw_sha256: null },
       'opus security 1 (codex unavailable)': opus({ verdict: 'PASS', blocking: [] }), 'record opus security 1': stub(),
@@ -182,7 +195,7 @@ async function buildV2(c, opts = {}) {
     }),
     ...(opts.table || {}),
   };
-  const { result, calls } = await run('build', buildArgs(c, runDir, opts.args), many(responder(table)), opts.source ? { source: opts.source } : {});
+  const { result, calls } = await run('build', buildArgs(c, runDir, opts.args), many(responder(table)), { ...(opts.source ? { source: opts.source } : {}), ...(opts.runOpts || {}) });
   const file = path.join(c.root, `build-result-${runCount}.json`);
   fs.writeFileSync(file, JSON.stringify(result, null, 2) + '\n');
   return { result, calls, path: file, runDir };
@@ -410,7 +423,7 @@ describe('build modes: contract 1 stamps v1 (spec_path) or charge-only (charge o
   const pinned = { head_before: sha, head_after: sha, status_before: [], status_after: [] };
   const v1 = { feature_id: 'f', repo: '/repo', work_branch: 'w', run_dir: '/state/build', review_runner: RUNNER, suite_cmd: 'npm test', security_schema: SEC_SCHEMA };
   const replies = () => [{ blocked: false, summary: 'done', files_changed: ['app.js'], commit: sha, base_commit: base },
-    { verdict: 'PASS', verdict_reasons: ['no triggering findings'], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null, validation_outcome: null, run_dir: '/state/build/review-1/implementation-x', result_sha256: digest, codex_available: true, head_sha: sha, changed: [{ status: 'M', path: 'app.js' }] },
+    { verdict: 'PASS', verdict_reasons: ['no triggering findings'], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null, validation_outcome: null, run_dir: '/state/build/review-1/implementation-x', result_sha256: digest, codex_available: true, head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: relayDigest([{ status: 'M', path: 'app.js' }]) },
     { verdict: 'PASS', blocking: [], codex_available: true },
     { passed: true, counts: '1 passed', failures: [], completed: true, other_failures: [], log_path: '/state/build/suite-1.txt', log_sha256: digest, ...pinned }];
   for (const [mode, extra] of [['v1', { spec_path: '/state/spec.md' }], ['v1', { contract: 1, spec_path: '/state/spec.md', charge: 'also this' }], ['charge-only', { charge: 'Fix the CI failure' }], ['charge-only', { contract: 1, charge: 'x' }]]) {
@@ -940,7 +953,11 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       gpBlocks(p, ['setup', 'cleanup', 'record']);
       assert.match(p, /^Reply file: \S+\/fallback-reply\.json$/m, `${label}: the reviewer writes its own reply to the reply file`);
       assert.doesNotMatch(p, /GP_REPLY|<<'GP_JSON'/, `${label}: no reply is spliced into a shell heredoc`);
-      assert.deepEqual(b.calls.find(x => x.options.label === label).options.schema.required.slice().sort(), ['record_path', 'record_sha256'], `${label}: it returns only the record path and hash`);
+      // Q238: the implementation reviewer also answers its reply's changed list (git's paths, no review text), gated only
+      // when it matches the record's digest; every other reviewer answers only the record path and hash.
+      // Q241: and setup's changed_digest line, which the workflow matches the list to (git's digest).
+      const keys = label.startsWith('opus review') ? ['changed', 'changed_digest', 'record_path', 'record_sha256'] : ['record_path', 'record_sha256'];
+      assert.deepEqual(b.calls.find(x => x.options.label === label).options.schema.required.slice().sort(), keys, `${label}: it returns only the record path and hash${keys.length > 2 ? ', the changed list and its setup digest' : ''}`);
     }
     for (const x of b.calls.filter(x => !/^opus /.test(x.options.label))) {
       assert.ok(!x.prompt.includes(TOK), `${x.options.label}: no other prompt carries the reviewer's reply`);
@@ -981,7 +998,7 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       'record opus review 1': stub(), 'record opus review 2': stub(), 'record opus security 2': stub(),
       'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [{ severity: 'MINOR', confidence: 0.9, iso_property: null, ...prose(1) },
         { severity: 'MAJOR', confidence: 0.95, iso_property: null, ...prose(2) }], note: `${MARK}-note`, head_sha: headSha, changed })),
-      'codex review 2': { ...UNAVAILABLE, head_sha: '', changed: [] },
+      'codex review 2': { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' },
       'opus review 2 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [], note: `${MARK}-note-2`, head_sha: headSha, changed })),
       'codex security 2': { verdict: 'ERROR', blocking: [], codex_available: false, raw_sha256: null },
       'opus security 2 (codex unavailable)': opus({ verdict: 'PASS', blocking: [], note: `${MARK}-sec-note` }),
@@ -1069,6 +1086,149 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       assert.match(JSON.stringify(b.result), /did not check/, name);
       assert.ok(!labels(b.calls).includes('suite 1'), `${name}: nothing ran after the misreported check`);
     }
+  });
+
+  // Q238: a build lane whose change had 757 paths (744 walk PNGs) BLOCKED at the record step although its record and
+  // hash were right: --check printed the whole changed list (~89 KB) and the low-effort relay handed back a ~2 KB
+  // summary, so no --check line matched. The relay below models that: it returns at most 2 KB of stdout. --check now
+  // prints changed as { count, sha256 }; the list the build gates is the reviewer's own answer, accepted only when its
+  // digest equals the record's. A list that differs from the record's in any path still BLOCKS.
+  const BIG = 757;
+  const bigFiles = () => {
+    const files = { ...IMPL_FILES };
+    for (let i = 0; Object.keys(files).length < BIG; i++) files[`src/walk/frame-${String(i).padStart(4, '0')}.png`] = `png ${i}\n`;
+    return files;
+  };
+  const twoKbRelay = () => scriptStep(r => ({ exit_code: r.exit_code, stdout: r.stdout.length > 2048 ? r.stdout.slice(0, 1900) + '\n[... output summarised ...]' : r.stdout }));
+  test('fallback record (Q238): a 757-path change checks through a relay that returns at most 2 KB of stdout, and the build gates every path', async (t) => {
+    const c = frozenRepo(t);
+    const files = bigFiles();
+    const b = await buildV2(c, { fallback: true, files, args: { review_fallback: 'opus-high' }, table: { 'record opus review 1': twoKbRelay(), 'record opus security 1': twoKbRelay() } });
+    assert.equal(b.result.status, 'PASS', JSON.stringify(b.result).slice(0, 1500));
+    assert.deepEqual([...b.result.files].sort(), Object.keys(files).sort(), 'the build adopts all 757 paths git showed');
+    const rec = b.result.review_files.find(e => e.step === 'implementation' && e.round === 1);
+    assert.equal(JSON.parse(fs.readFileSync(rec.fallback_review_path, 'utf8')).reply.changed.length, BIG, 'the record holds the whole list');
+  });
+
+  test('fallback record (Q238): a reviewer answer whose changed list differs from its record in any path BLOCKS the stage', async (t) => {
+    const cases = {
+      'a path dropped': l => l.slice(1),
+      'a path added': l => [...l, { status: 'A', path: 'src/not-in-the-change.js' }],
+      'a path renamed': l => l.map((x, i) => (i === 2 ? { ...x, path: x.path + '.bak' } : x)),
+      'a status changed': l => l.map((x, i) => (i === 0 ? { ...x, status: 'D' } : x)),
+      'no list': () => undefined,
+      'a status that is an array': l => l.map((x, i) => (i === 0 ? { ...x, status: [x.status] } : x)),
+    };
+    for (const [name, edit] of Object.entries(cases)) {
+      const c = frozenRepo(t);
+      const base = opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed }));
+      const b = await buildV2(c, { fallback: true, files: bigFiles(), args: { review_fallback: 'opus-high' }, table: {
+        'record opus review 1': twoKbRelay(),
+        'opus review 1 (codex unavailable)': (prompt, o, calls) => { const a = base(prompt, o, calls); const l = edit(a.changed); const { changed, ...rest } = a; return l === undefined ? rest : { ...rest, changed: l }; },
+      }, ...(name === 'no list' || name === 'a status that is an array' ? { runOpts: { nonConforming: ['opus review 1 (codex unavailable)'] } } : {}) });
+      assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
+      assert.match(JSON.stringify(b.result), /changed/, name);
+      assert.ok(!labels(b.calls).includes('suite 1'), `${name}: nothing ran after the unmatched list`);
+    }
+  });
+
+  // Q240: the codex review relay copies git's changed list as a structured field. A shortened but valid array used to
+  // pass silently (files/deleted under-reported, E_SCOPE saw only the relayed paths). Setup now prints
+  // changed_digest: <count> <sha256> over the sorted "<status>\t<path>" lines, the relay copies it, and the workflow gates
+  // the relayed list against it. The digest here comes from running the real setup line of the prompt.
+  const codexBig = (c, runDir, edit = l => l) => (prompt, o, calls) => {
+    const reply = codexReview(c, path.join(runDir, 'review-1'), 1)(prompt, o, calls);
+    return { ...reply, changed: edit(reply.changed) };
+  };
+  test('codex relay (Q240): a 757-path codex change relayed with its setup digest PASSes and the build gates every path', async (t) => {
+    const c = frozenRepo(t);
+    const files = bigFiles();
+    const runDir = freshRun(c, 'build');
+    const b = await buildV2(c, { runDir, files, table: { 'codex review 1': codexBig(c, runDir) } });
+    assert.equal(b.result.status, 'PASS', JSON.stringify(b.result).slice(0, 1500));
+    assert.deepEqual([...b.result.files].sort(), Object.keys(files).sort());
+    const p = b.calls.find(x => x.options.label === 'codex review 1');
+    assert.match(p.prompt, /changed_digest/, 'the relay is told to report changed_digest');
+    assert.ok(p.options.schema.required.includes('changed_digest'), 'changed_digest is a required relay field');
+  });
+
+  test('codex relay (Q240): a relayed changed list that differs from git\'s in any path BLOCKS the stage', async (t) => {
+    const cases = {
+      'shortened (a valid array, the last 10 paths dropped)': l => l.slice(0, -10),
+      'a path added': l => [...l, { status: 'A', path: 'src/not-in-the-change.js' }],
+      'a path renamed': l => l.map((x, i) => (i === 5 ? { ...x, path: x.path + '.bak' } : x)),
+      'a status changed': l => l.map((x, i) => (i === 0 ? { ...x, status: 'D' } : x)),
+    };
+    for (const [name, edit] of Object.entries(cases)) {
+      const c = frozenRepo(t);
+      const runDir = freshRun(c, 'build');
+      const b = await buildV2(c, { runDir, files: bigFiles(), table: { 'codex review 1': codexBig(c, runDir, edit) } });
+      assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
+      assert.match(JSON.stringify(b.result), /changed/, name);
+      assert.ok(!labels(b.calls).includes('suite 1'), `${name}: nothing ran after the unmatched list`);
+      assert.ok(!labels(b.calls).includes('fix 1'), `${name}: nothing went to a fixer`);
+    }
+  });
+
+  // Q241 (review of #76): more ways a relayed list or digest can be wrong, on the codex relay (codex_available true) and on
+  // the Opus fallback, whose list was checked only against its own record digest, never against git's. A reply whose
+  // shape breaks the schema is declared nonConforming. A relay that copies the whole setup line still parses.
+  const HEX63 = 'a'.repeat(63);
+  const broken = {
+    'a path that appears twice': { list: l => [...l.slice(0, 4), l[3], ...l.slice(4)] },
+    'a status given as an array': { list: l => l.map((x, i) => (i === 0 ? { ...x, status: [x.status] } : x)), nonConforming: true },
+    'changed_digest missing': { digest: () => undefined, nonConforming: true },
+    'changed_digest empty': { digest: () => '' },
+    'changed_digest with a 63-hex sha256': { digest: () => `3 ${HEX63}` },
+    'changed_digest in uppercase hex': { digest: d => d.toUpperCase() },
+  };
+  const withDigest = (r, digest) => { const { changed_digest, ...rest } = r; const d = digest(changed_digest); return d === undefined ? rest : { ...rest, changed_digest: d }; };
+  test('codex relay (Q241): a duplicated path, an array status, or a missing or malformed changed_digest BLOCKS; a copied whole setup line parses', async (t) => {
+    for (const [name, x] of Object.entries(broken)) {
+      const c = frozenRepo(t);
+      const runDir = freshRun(c, 'build');
+      const relay = (prompt, o, calls) => {
+        const r = codexBig(c, runDir, x.list || (l => l))(prompt, o, calls);
+        assert.equal(r.codex_available, true);
+        return x.digest ? withDigest(r, x.digest) : r;
+      };
+      const b = await buildV2(c, { runDir, files: bigFiles(), table: { 'codex review 1': relay }, ...(x.nonConforming ? { runOpts: { nonConforming: ['codex review 1'] } } : {}) });
+      assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
+      assert.match(JSON.stringify(b.result), /changed/, name);
+      assert.ok(!labels(b.calls).includes('suite 1') && !labels(b.calls).includes('fix 1'), `${name}: no fixer and no suite ran`);
+    }
+    const c = frozenRepo(t);
+    const runDir = freshRun(c, 'build');
+    const b = await buildV2(c, { runDir, files: bigFiles(), table: { 'codex review 1': (prompt, o, calls) => withDigest(codexBig(c, runDir)(prompt, o, calls), d => `changed_digest: ${d}`) } });
+    assert.equal(b.result.status, 'PASS', `a whole copied setup line: ${JSON.stringify(b.result).slice(0, 1500)}`);
+  });
+
+  test('opus fallback (Q241): its changed list is gated against git\'s setup digest, not only its own record: a list shortened in both reply and answer BLOCKS', async (t) => {
+    const cases = {
+      'shortened the same way in the reply and the answer': { list: l => l.slice(0, -10) },
+      'a path added in both': { list: l => [...l, { status: 'A', path: 'src/not-in-the-change.js' }] },
+      'a status changed in both': { list: l => l.map((x, i) => (i === 0 ? { ...x, status: 'D' } : x)) },
+      ...broken,
+    };
+    for (const [name, x] of Object.entries(cases)) {
+      const c = frozenRepo(t);
+      const base = opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed: (x.list || (l => l))(changed) }));
+      const reviewer = (prompt, o, calls) => { const a = base(prompt, o, calls); return x.digest ? withDigest(a, x.digest) : a; };
+      const b = await buildV2(c, { fallback: true, files: bigFiles(), args: { review_fallback: 'opus-high' },
+        table: { 'opus review 1 (codex unavailable)': reviewer, 'record opus review 1': twoKbRelay() },
+        ...(x.nonConforming ? { runOpts: { nonConforming: ['opus review 1 (codex unavailable)'] } } : {}) });
+      assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
+      assert.match(JSON.stringify(b.result), /changed/, name);
+      assert.ok(!labels(b.calls).includes('suite 1') && !labels(b.calls).includes('fix 1'), `${name}: no fixer and no suite ran`);
+    }
+    const c = frozenRepo(t);
+    const base = opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed }));
+    const b = await buildV2(c, { fallback: true, files: bigFiles(), args: { review_fallback: 'opus-high' },
+      table: { 'opus review 1 (codex unavailable)': (prompt, o, calls) => withDigest(base(prompt, o, calls), d => `changed_digest: ${d}`), 'record opus review 1': twoKbRelay() } });
+    assert.equal(b.result.status, 'PASS', `a whole copied setup line: ${JSON.stringify(b.result).slice(0, 1500)}`);
+    const p = b.calls.find(x => x.options.label === 'opus review 1 (codex unavailable)');
+    assert.ok(p.options.schema.required.includes('changed_digest'), 'changed_digest is a required answer field');
+    assert.match(p.prompt, /changed_digest/, 'the reviewer is told to answer changed_digest');
   });
 
   // reviews.reviewer: opus-high (the either/or reviewer choice): every review runs with Opus directly, no codex relay at all,
@@ -2633,7 +2793,7 @@ const implementationRows = src => {
         const table = {
           'design preflight': stub(), implement: noChange(cc), 'test-first red': stub(), 'suite 1': suiteStep(), 'fix 1': STOP,
           'codex security 1': codexSecurity(path.join(runDir, 'security-1')),
-          'codex review 1': side === 'codex' ? () => ({ ...codexAt(ran, path.join(runDir, 'review-1')), changed: changedOf(cc) }) : { ...UNAVAILABLE, head_sha: '', changed: [] },
+          'codex review 1': side === 'codex' ? (prompt) => ({ ...codexAt(ran, path.join(runDir, 'review-1')), changed: changedOf(cc), changed_digest: setupDigest(prompt) }) : { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' },
           'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ ...P.fallbackReply(row), head_sha: headSha, changed })), 'record opus review 1': stub(),
         };
         const { result, calls } = await run('build', buildArgs(cc, runDir, { review_fallback: 'opus-high' }), many(responder(table)));
@@ -2698,7 +2858,7 @@ const implementationRows = src => {
   describe('#37 relay waits executed against contract-2 build and verify (real runner, fake codex)', { concurrency: true }, () => {
     const R = new Function('fs', 'os', 'path', 'crypto', 'assert', 'spawn', 'spawnSync', 'after', 'run', 'gpBlocks', 'pollLimit', 'STOP', '__dirname', 'gitEnv',
       sliceOf('relay-wait.test.js', "const SKILLS = path.resolve(__dirname, '..', '..');", '// ---- the deadline premise') +
-      '\nreturn { relay, reviewReply, rawReply, assertWaited, envWith, envWithout, resultOf, rawOf, setupHead, setupChanged, quotedTask, worktrees };')(
+      '\nreturn { relay, reviewReply, rawReply, assertWaited, envWith, envWithout, resultOf, rawOf, setupHead, setupChanged, setupDigest, quotedTask, worktrees };')(
       fs, os, path, crypto, assert, spawn, spawnSync, after, run, gpBlocks, pollLimit, STOP, __dirname, gitEnv);
     const rawSha = (t, file) => ((t.cleanup.stdout.split('\n').find(l => l.endsWith(' ' + file) || l.endsWith('*' + file)) || '').split(/\s+/)[0]) || null;
 
@@ -2713,7 +2873,7 @@ const implementationRows = src => {
         'design preflight': stub(), implement: implement(c), 'test-first red': stub(), 'suite 1': suiteStep(),
         'codex review 1': async (prompt) => {
           const tr = traces.review = await R.relay(prompt, env, reviewOut, R.resultOf(reviewOut, 'implementation'));
-          return { ...R.reviewReply(tr, reviewOut, 'implementation'), head_sha: R.setupHead(tr), changed: R.setupChanged(tr) };
+          return { ...R.reviewReply(tr, reviewOut, 'implementation'), head_sha: R.setupHead(tr), changed: R.setupChanged(tr), changed_digest: R.setupDigest(tr) };
         },
         'codex security 1': async (prompt) => {
           traces.secPrompt = prompt;
@@ -2776,7 +2936,7 @@ const implementationRows = src => {
       const probeFailed = tr => { assert.equal(tr.setup.status, 3); assert.match(tr.setup.stdout, /GP_CODEX_UNAVAILABLE/); };
       const { result: br } = await run('build', buildArgs(c, buildDir, { review_fallback: 'opus-high' }), many(responder({
         'design preflight': stub(), implement: implement(c), 'test-first red': stub(), 'suite 1': suiteStep(), 'record opus review 1': stub(), 'record opus security 1': stub(),
-        'codex review 1': async (prompt) => { traces.review = await noCodex(prompt); return { ...R.reviewReply(traces.review), head_sha: '', changed: [] }; },
+        'codex review 1': async (prompt) => { traces.review = await noCodex(prompt); return { ...R.reviewReply(traces.review), head_sha: '', changed: [], changed_digest: '' }; },
         'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed })),
         'codex security 1': async (prompt) => { traces.security = await noCodex(prompt); return { ...R.rawReply(traces.security), raw_sha256: null }; },
         'opus security 1 (codex unavailable)': opus({ verdict: 'PASS', blocking: [] }),

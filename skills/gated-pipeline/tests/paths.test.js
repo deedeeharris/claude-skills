@@ -170,7 +170,10 @@ function opus(reply) {
     const headSha = (setup.stdout.match(/^head_sha: ([0-9a-f]{40})$/m) || [])[1];
     const changed = setup.stdout.includes('\nchanged:\n') ? setup.stdout.split('\nchanged:\n')[1].trim().split('\n').map(l => ({ status: l.split('\t')[0], path: l.split('\t')[1] })) : undefined;
     const value = typeof reply === 'function' ? reply({ headSha, changed }) : reply;
-    return hasRecord(prompt) ? fallbackRecord(prompt, value) : value;
+    // Q241: an implementation reviewer also answers setup's changed_digest line, copied as printed.
+    const ack = hasRecord(prompt) ? fallbackRecord(prompt, value) : null;
+    const changedDigest = (setup.stdout.match(/^changed_digest: (\d+ [0-9a-f]{64})$/m) || [])[1];
+    return ack ? { ...ack, ...(ack.changed ? { changed_digest: changedDigest } : {}) } : value;
   };
 }
 function sh(body, cwd, env) {
@@ -264,7 +267,7 @@ test(`5.2 workflows (${MOCKED}): design, build and verify contract 2 run to PASS
   const b = await run('build', bArgs, many(responder({
     'design preflight': stub(), implement, 'test-first red': stub(),
     'suite 1': scriptStep(r => ({ stdout: r.stdout, exit_code: r.exit_code, failures: [], other_failures: [] })),
-    'codex review 1': { ...NOCODEX, head_sha: '', changed: [] },
+    'codex review 1': { ...NOCODEX, head_sha: '', changed: [], changed_digest: '' },
     'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed })), 'record opus review 1': stub(),
     'codex security 1': { verdict: 'ERROR', blocking: [], codex_available: false, raw_sha256: null },
     'opus security 1 (codex unavailable)': opus({ verdict: 'PASS', blocking: [] }), 'record opus security 1': stub(),

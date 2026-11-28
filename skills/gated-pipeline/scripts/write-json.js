@@ -18,10 +18,11 @@
 // It prints { path, sha256, verdict_inputs } on one line and writes nothing. verdict_inputs (verdictInputs below) is
 // only what the workflows' verdict rule reads from the record: the gate_kind and reviewer label, and from the reply
 // the per-finding id (F<n> = reply.findings[n-1], B<n> = reply.blocking[n-1]), severity, confidence and iso_property,
-// the verdict and blocked fields, head_sha and changed, and the pinned git state (head_before, status_before,
-// head_after, status_after). No title, detail, location, note, summary, requirement evidence or other review text is
-// ever printed: the agent that runs --check hands its stdout back to the workflow, and an agent carrying another
-// model's review text is refused as reasoning extraction. Every reader that needs the text reads the file itself.
+// the verdict and blocked fields, head_sha, changed as a fixed-size { count, sha256 } digest (changedDigest below; never
+// the list), and the pinned git state (head_before, status_before, head_after, status_after). No title, detail,
+// location, note, summary, requirement evidence or other review text is ever printed: the agent that runs --check
+// hands its stdout back to the workflow, and an agent carrying another model's review text is refused as reasoning
+// extraction. Every reader that needs the text reads the file itself.
 // A heredoc run with its indentation kept (a block copied as `  node write-json.js ... <<'GP_JSON'` with `  GP_JSON`
 // closing it) does not end at the indented terminator: bash hands that line, and any whitespace before the body, to stdin.
 // So a final GP_JSON line with optional leading and trailing blanks (spaces or tabs) is dropped from stdin (heredocBody)
@@ -126,6 +127,19 @@ const label = v => (typeof v === 'string' && LABEL.test(v) ? v : 'other');
 const sha40 = v => (typeof v === 'string' && SHA40.test(v) ? v : null);
 const statusLines = v => (Array.isArray(v) ? v.map(l => (l === '' ? '' : typeof l === 'string' && STATUS_LINE.test(l) ? l : UNREADABLE_STATUS)) : null);
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+// The changed list as a fixed-size digest, never the list itself (Q238: a 757-path change made the --check line ~89 KB and
+// the low-effort relay that hands it back returned a summary, so the stage BLOCKED on a correct record). Each entry is
+// bounded first (a status token, else X; a one-line path, else UNREADABLE_PATH), then the "<status>\t<path>" lines are
+// sorted (JavaScript string order), joined with "\n" and hashed as UTF-8. The workflows compute the same digest of the
+// list the reviewer answered with (changedDigest in the review relay block) and gate that list only when the two match.
+function changedDigest(list) {
+  const lines = list.map(x => {
+    const c = isObj(x) ? x : {};
+    const status = typeof c.status === 'string' && /^[A-Z][0-9]{0,3}$/.test(c.status) ? c.status : 'X';
+    return `${status}\t${typeof c.path === 'string' && /^[^\r\n]{1,4096}$/.test(c.path) ? c.path : UNREADABLE_PATH}`;
+  });
+  return { count: list.length, sha256: sha256(Buffer.from(lines.sort().join('\n'), 'utf8')) };
+}
 function verdictInputs(record) {
   const reply = isObj(record.reply) ? record.reply : {};
   const out = {};
@@ -141,13 +155,7 @@ function verdictInputs(record) {
   if (typeof reply.blocked === 'boolean') out.blocked = reply.blocked;
   for (const k of ['head_sha', 'head_before', 'head_after']) if (k in reply) out[k] = sha40(reply[k]);
   for (const k of ['status_before', 'status_after']) if (k in reply) out[k] = statusLines(reply[k]);
-  if (Array.isArray(reply.changed)) {
-    out.changed = reply.changed.map(x => {
-      const c = isObj(x) ? x : {};
-      return { status: typeof c.status === 'string' && /^[A-Z][0-9]{0,3}$/.test(c.status) ? c.status : 'X',
-        path: typeof c.path === 'string' && /^[^\r\n]{1,4096}$/.test(c.path) ? c.path : UNREADABLE_PATH };
-    });
-  }
+  if (Array.isArray(reply.changed)) out.changed = changedDigest(reply.changed);
   return { gate_kind: label(record.gate_kind), reviewer: label(record.reviewer), reply: out };
 }
 
@@ -172,4 +180,4 @@ function main(argv) {
 
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
 
-module.exports = { writeOnce, fsyncDir, check, verdictInputs, heredocBody, Refusal, SetupError, sha256 };
+module.exports = { writeOnce, fsyncDir, check, verdictInputs, changedDigest, heredocBody, Refusal, SetupError, sha256 };
