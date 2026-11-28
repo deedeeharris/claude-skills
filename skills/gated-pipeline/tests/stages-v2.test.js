@@ -189,17 +189,20 @@ async function buildV2(c, opts = {}) {
 }
 async function verifyV2(c, build, opts = {}) {
   const runDir = opts.runDir || freshRun(c, 'verify');
-  const patch = id => () => {
-    const dir = path.join(runDir, 'negative', id);
+  const patch = (id, sub = id) => () => {
+    const dir = path.join(runDir, 'negative', sub);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'mutation.patch'), (opts.mutations && opts.mutations[id]) || c.MUTATION);
   };
-  const negative = id => async (prompt, options, calls) => { patch(id)(); return stub(opts.negativeEnv)(prompt, options, calls); };
+  const negative = (id, sub = id) => async (prompt, options, calls) => { patch(id, sub)(); return stub(opts.negativeEnv)(prompt, options, calls); };
   const table = {
     'plan preflight': stub(), 'check CHECK-LINT': stub(), 'check CHECK-LIVE': stub(), ...proofStubs(),
     'negative control HELLO-001-AC1': negative('HELLO-001-AC1'), 'negative control HELLO-001-AC4': negative('HELLO-001-AC4'),
     // every control's decision reads its record back from disk with one read-only agent (design 6.4)
     'readback negative control HELLO-001-AC1': stub(), 'readback negative control HELLO-001-AC4': stub(),
+    // a control whose first attempt left no record on disk is run once more in <id>.retry1 (same mutation)
+    'negative control HELLO-001-AC1 retry 1': negative('HELLO-001-AC1', 'HELLO-001-AC1.retry1'), 'negative control HELLO-001-AC4 retry 1': negative('HELLO-001-AC4', 'HELLO-001-AC4.retry1'),
+    'readback negative control HELLO-001-AC1 retry 1': stub(), 'readback negative control HELLO-001-AC4 retry 1': stub(),
     'pinned state': stub(), 'completion proof': stub(),
     ...(opts.fallback ? {
       'codex final review': { ...UNAVAILABLE, head_sha: head(c) },
@@ -1782,6 +1785,7 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
   // The live case: the negative-control agent really ran run-frozen.js (its record is on disk) but returned invented
   // stdout. ONE read-only readback agent (test -f, sha256sum, cat; nothing runs, nothing is written) recovers the record;
   // a missing record, a refusal or a blocked reply keeps today's outcome, and completion still re-derives every record.
+  // A negative control whose first attempt left no record on disk (and no drift) is run once more in <id>.retry1.
   describe('record readback after a paraphrased run-frozen reply (mocked agents, real scripts)', { concurrency: 1 }, () => {
     let c, b;
     after(() => c && fs.rmSync(c.root, { recursive: true, force: true }));
@@ -1797,15 +1801,40 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
     const callOf = (v, label) => v.calls.find(x => x.options.label === label);
     const negDir = (runDir, id) => path.join(runDir, 'negative', id);
     const negRecord = (runDir, id) => path.join(negDir(runDir, id), `negative:${id}.record.json`);
+    // The one retry of a control whose first attempt left no record on disk runs in its own fresh out dir.
+    const retryDir = (runDir, id) => path.join(runDir, 'negative', `${id}.retry1`);
+    const retryRecord = (runDir, id) => path.join(retryDir(runDir, id), `negative:${id}.record.json`);
+    // The retry is disclosed in readback[]: exactly one { step, retried, first_attempt_dir, retry_dir, reason } entry.
+    const retried = (r, runDir, id) => {
+      const e = r.readback.filter(x => x.retried);
+      assert.equal(e.length, 1, 'one retry disclosed in readback[]: ' + JSON.stringify(r.readback));
+      sameKeys(e[0], ['step', 'retried', 'first_attempt_dir', 'retry_dir', 'reason']);
+      assert.equal(e[0].step, `negative control ${id}`);
+      assert.equal(e[0].retried, true);
+      assert.equal(e[0].first_attempt_dir, negDir(runDir, id));
+      assert.equal(e[0].retry_dir, retryDir(runDir, id));
+      assert.match(e[0].reason, /left no record on disk/);
+      return e[0];
+    };
+    // A control agent that writes `patch` into `dir` and really runs the block it was given, replying faithfully.
+    const realNegativeAt = (dir, { patch = c.MUTATION } = {}) => (prompt, options, calls) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'mutation.patch'), patch);
+      return stub()(prompt, options, calls);
+    };
+    const noRetry = v => {
+      assert.ok(!labels(v.calls).some(l => / retry 1$/.test(l)), 'no retry: ' + labels(v.calls).join(', '));
+      assert.ok(!(v.result.readback || []).some(x => x.retried), 'no retry disclosed');
+    };
     // What the live relay returned instead of run-frozen's line: a result_path that does not exist, a verdict run-frozen
     // never prints and a patch hash that is not the patch's.
     const invented = (runDir, id) => JSON.stringify({ target: `negative:${id}`, result_path: path.join(negDir(runDir, id), 'result.json'), verdict: 'PASS',
       baseline_exit_code: 0, exit_code: 1, patch_sha256: 'f'.repeat(64) }) + '\n';
     // The control's agent writes the frozen mutation as its patch, really runs the block (unless run: false), then
     // paraphrases: it returns invented stdout instead of what the block printed.
-    const paraphrasedNegative = (runDir, id, { run: really = true, patch = c.MUTATION } = {}) => (prompt, options, calls) => {
-      fs.mkdirSync(negDir(runDir, id), { recursive: true });
-      fs.writeFileSync(path.join(negDir(runDir, id), 'mutation.patch'), patch);
+    const paraphrasedNegative = (runDir, id, { run: really = true, patch = c.MUTATION, dir = negDir(runDir, id) } = {}) => (prompt, options, calls) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'mutation.patch'), patch);
       if (really) { const real = stub()(prompt, options, calls); assert.equal(real.exit_code, 0, real.stdout); }
       return { stdout: invented(runDir, id), exit_code: 0 };
     };
@@ -1847,18 +1876,91 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       assert.deepEqual(JSON.parse(fs.readFileSync(r.verify_result_path, 'utf8')).readback, r.readback);
     });
 
-    test('(b) a paraphrased reply and NO record file (run-frozen never ran) -> the readback finds nothing: INCOMPLETE at negative controls as today, the reason names both', async () => {
+    test('(b) a paraphrased reply and NO record file (run-frozen never ran), and the one retry leaves none either -> INCOMPLETE at negative controls, the reason names both attempts', async () => {
       const id = 'HELLO-001-AC1';
-      const v = await verifyV2(c, b, { table: runDir => ({ [`negative control ${id}`]: paraphrasedNegative(runDir, id, { run: false }), [`readback negative control ${id}`]: stub() }) });
+      const v = await verifyV2(c, b, { table: runDir => ({ [`negative control ${id}`]: paraphrasedNegative(runDir, id, { run: false }), [`readback negative control ${id}`]: stub(),
+        [`negative control ${id} retry 1`]: paraphrasedNegative(runDir, id, { run: false, dir: retryDir(runDir, id) }), [`readback negative control ${id} retry 1`]: stub() }) });
       const r = v.result;
       assert.equal(r.status, 'INCOMPLETE', JSON.stringify(r).slice(0, 2000));
       assert.equal(r.stage, 'negative controls');
       assert.match(r.reason, new RegExp(`negative control ${id} did not run`));
       assert.match(r.reason, /no printed record line/);
       assert.match(r.reason, /readback: .*no record file/);
-      assert.deepEqual(r.readback, []);
-      assert.deepEqual(labels(v.calls).slice(-2), [`negative control ${id}`, `readback negative control ${id}`]);
+      assert.ok(r.reason.includes(negDir(v.runDir, id)) && r.reason.includes(retryDir(v.runDir, id)), 'the reason names both attempts: ' + r.reason);
+      assert.match(r.reason, /first attempt.*retry/);
+      retried(r, v.runDir, id);
+      assert.equal(r.readback.length, 1, 'nothing was recovered');
+      assert.deepEqual(labels(v.calls).slice(-4), [`negative control ${id}`, `readback negative control ${id}`, `negative control ${id} retry 1`, `readback negative control ${id} retry 1`]);
+      assert.equal(labels(v.calls).filter(l => l === `negative control ${id} retry 1`).length, 1, 'at most one retry');
       assert.ok(!fs.existsSync(negRecord(v.runDir, id)));
+      assert.ok(!fs.existsSync(retryRecord(v.runDir, id)));
+      assert.ok(!labels(v.calls).includes('completion proof'));
+    });
+
+    test('(a) the first attempt leaves NO record on disk, the one retry in <id>.retry1 leaves a correct red -> the control PASSES from the retry\'s disk record and the retry is disclosed', async () => {
+      const id = 'HELLO-001-AC1';
+      const v = await verifyV2(c, b, { table: runDir => ({ [`negative control ${id}`]: paraphrasedNegative(runDir, id, { run: false }), [`readback negative control ${id}`]: stub(),
+        [`negative control ${id} retry 1`]: realNegativeAt(retryDir(runDir, id)), [`readback negative control ${id} retry 1`]: stub() }) });
+      const r = v.result;
+      assert.equal(r.status, 'PASS', JSON.stringify(r).slice(0, 3000));
+      assert.deepEqual(labels(v.calls).slice(-6), [`negative control ${id}`, `readback negative control ${id}`, `negative control ${id} retry 1`, `readback negative control ${id} retry 1`, 'pinned state', 'completion proof']);
+      const e = retried(r, v.runDir, id);
+      assert.match(e.reason, /no record file/);
+      assert.equal(r.readback.length, 1, 'the retry printed its record faithfully: only the retry is disclosed');
+      // decided from the retry's own record on disk, which completion re-derives
+      const rec = retryRecord(v.runDir, id);
+      const value = JSON.parse(fs.readFileSync(rec, 'utf8'));
+      assert.equal(value.baseline_exit_code, 0);
+      assert.notEqual(value.exit_code, 0);
+      assert.equal(value.mutation_patch_path, path.join(retryDir(v.runDir, id), 'mutation.patch'));
+      assert.deepEqual(r.negative_controls, [{ id, record_path: rec, record_sha256: sha256(fs.readFileSync(rec)) }]);
+      assert.equal(r.completion.passed, true);
+      // the first attempt's files stay untouched as evidence: its patch, and still no record
+      assert.equal(fs.readFileSync(path.join(negDir(v.runDir, id), 'mutation.patch'), 'utf8'), c.MUTATION);
+      assert.ok(!fs.existsSync(negRecord(v.runDir, id)));
+      // the retry writes the frozen mutation and goes through run-frozen.js into its fresh out dir, and is read back read-only
+      const retryPrompt = callOf(v, `negative control ${id} retry 1`).prompt;
+      assert.ok(retryPrompt.includes(path.join(retryDir(v.runDir, id), 'mutation.patch')), 'the retry writes its own patch');
+      assert.ok(retryPrompt.includes(path.join(retryDir(v.runDir, id), 'draft')), 'the retry uses its own draft');
+      const block = gpExecBlocks(retryPrompt)[0];
+      assert.match(block, /run-frozen\.js/);
+      assert.ok(block.includes(`--out-dir '${retryDir(v.runDir, id)}'`), block);
+      assert.ok(block.includes(`--patch '${path.join(retryDir(v.runDir, id), 'mutation.patch')}'`), block);
+      const rb = readOnly(callOf(v, `readback negative control ${id} retry 1`));
+      assert.ok(rb.includes(rec), rb);
+      assert.deepEqual(JSON.parse(fs.readFileSync(r.verify_result_path, 'utf8')).readback, r.readback);
+    });
+
+    test('(c) a record exists on disk but shows no red (a weak control) -> INCOMPLETE at negative controls, no retry', async () => {
+      const id = 'HELLO-001-AC1';
+      const weak = c.MUTATION.replace("+module.exports = () => 'goodbye';", "+module.exports = () => 'hello'; // unchanged");
+      const v = await verifyV2(c, b, { table: runDir => ({ [`negative control ${id}`]: realNegativeAt(negDir(runDir, id), { patch: weak }) }) });
+      assert.equal(v.result.status, 'INCOMPLETE', JSON.stringify(v.result).slice(0, 2000));
+      assert.equal(v.result.stage, 'negative controls');
+      assert.match(v.result.reason, /mutated proof exit 0: the mutation did not make it fail/);
+      assert.ok(fs.existsSync(negRecord(v.runDir, id)));
+      noRetry(v);
+      assert.ok(!fs.existsSync(retryDir(v.runDir, id)));
+    });
+
+    test('(d) the work checkout drifted during the control (run-frozen refuses it, no record) -> HEAD_MOVED, no retry; a blocked relay -> BLOCKED, no retry', async () => {
+      const id = 'HELLO-001-AC1';
+      const stray = path.join(c.repo, 'src', 'stray.js');
+      const v = await verifyV2(c, b, { table: runDir => ({ [`negative control ${id}`]: async (prompt, options, calls) => {
+        fs.mkdirSync(negDir(runDir, id), { recursive: true });
+        fs.writeFileSync(path.join(negDir(runDir, id), 'mutation.patch'), c.MUTATION);
+        fs.writeFileSync(stray, 'stray\n');
+        return stub()(prompt, options, calls);
+      } }) });
+      fs.rmSync(stray, { force: true });
+      assert.equal(v.result.status, 'HEAD_MOVED', JSON.stringify(v.result).slice(0, 2000));
+      assert.equal(v.result.stage, 'negative controls');
+      assert.ok(!fs.existsSync(negRecord(v.runDir, id)), 'run-frozen wrote no record for the dirty checkout');
+      noRetry(v);
+      assert.ok(!fs.existsSync(retryDir(v.runDir, id)));
+      const blocked = await verifyV2(c, b, { table: { [`negative control ${id}`]: { stdout: '', exit_code: 0, blocked: true, note: 'a command was refused' } } });
+      assert.equal(blocked.result.status, 'BLOCKED', JSON.stringify(blocked.result).slice(0, 2000));
+      noRetry(blocked);
     });
 
     test('(b) a blocked reply, or one showing run-frozen refusing the patch, gets no readback: today\'s BLOCKED / INCOMPLETE', async () => {
@@ -1876,7 +1978,10 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       // the decision reads the disk, which holds no record: the readback finds none and nothing is recovered
       assert.ok(labels(refused.calls).includes(`readback negative control ${id}`), labels(refused.calls).join(', '));
       assert.match(refused.result.reason, /readback: .*no record file/);
-      assert.deepEqual(refused.result.readback, []);
+      // the one retry (same refused mutation, its own out dir) leaves no record either; it is disclosed, nothing is recovered
+      assert.ok(labels(refused.calls).includes(`readback negative control ${id} retry 1`), labels(refused.calls).join(', '));
+      retried(refused.result, refused.runDir, id);
+      assert.equal(refused.result.readback.length, 1);
     });
 
     test('(c) a readback whose printed patch sha256 differs from the record\'s mutation_patch_sha256 -> not accepted: INCOMPLETE at negative controls', async () => {
@@ -2156,18 +2261,21 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
     });
     test('negative control: a fabricated printed record and NO record on disk -> INCOMPLETE "did not run", whatever the dump claims', async () => {
       const id = 'HELLO-001-AC1';
-      const v = await verifyV2(c, b, { table: runDir => ({ [`negative control ${id}`]: (prompt, options, calls) => {
-        fs.mkdirSync(negDir(runDir, id), { recursive: true });
-        fs.writeFileSync(path.join(negDir(runDir, id), 'mutation.patch'), c.MUTATION);
+      const fabricated = (runDir, dir) => (prompt, options, calls) => {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'mutation.patch'), c.MUTATION);
         return fabricatedDump(runDir, id, { id })();
-      } }) });
+      };
+      const v = await verifyV2(c, b, { table: runDir => ({ [`negative control ${id}`]: fabricated(runDir, negDir(runDir, id)), [`negative control ${id} retry 1`]: fabricated(runDir, retryDir(runDir, id)) }) });
       const r = v.result;
       assert.equal(r.status, 'INCOMPLETE', JSON.stringify(r).slice(0, 2000));
       assert.equal(r.stage, 'negative controls');
       assert.match(r.reason, new RegExp(`negative control ${id} did not run`));
       assert.match(r.reason, /the block printed a record, but readback: .*no record file/);
-      assert.deepEqual(r.readback, []);
+      retried(r, v.runDir, id);
+      assert.equal(r.readback.length, 1);
       assert.ok(!fs.existsSync(negRecord(v.runDir, id)));
+      assert.ok(!fs.existsSync(retryRecord(v.runDir, id)));
       assert.ok(!labels(v.calls).includes('completion proof'));
     });
     test('negative control: a printed copy showing a correct red while the disk record shows the mutated proof green -> INCOMPLETE, never PASS', async () => {
@@ -2252,12 +2360,15 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
         assert.match(p.result.readback[0].printed_mismatch, /the printed record differs from the record on disk/);
       }
       // the reply holds the markers but no record (run-frozen wrote none): the disk read finds none -> did not run
-      const v = await verifyV2(c, b, { table: runDir => ({ [`negative control ${id}`]: () => ({ stdout: 'run-frozen: the mutation patch does not apply\ngp-negative run-frozen exit: 1\n', exit_code: 1 }) }) });
+      const noRecord = () => ({ stdout: 'run-frozen: the mutation patch does not apply\ngp-negative run-frozen exit: 1\n', exit_code: 1 });
+      const v = await verifyV2(c, b, { table: { [`negative control ${id}`]: noRecord, [`negative control ${id} retry 1`]: noRecord } });
       assert.equal(v.result.status, 'INCOMPLETE', JSON.stringify(v.result).slice(0, 2000));
       assert.match(v.result.reason, new RegExp(`negative control ${id} did not run`));
       assert.match(v.result.reason, /readback: .*no record file/);
       assert.ok(labels(v.calls).includes(`readback negative control ${id}`));
-      assert.deepEqual(v.result.readback, []);
+      assert.ok(labels(v.calls).includes(`readback negative control ${id} retry 1`));
+      retried(v.result, v.runDir, id);
+      assert.equal(v.result.readback.length, 1);
     });
     test('negative control: a mutation that leaves the proof green (a weak control) -> INCOMPLETE at negative controls, before completion', async () => {
       const id = 'HELLO-001-AC1';
