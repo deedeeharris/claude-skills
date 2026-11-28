@@ -365,6 +365,43 @@ test('when a verify final review or compliance relay reports blocked with codex 
   assert.ok(!complianceBlocked.calls.some(c => c.options.model === 'opus'));
 });
 
+// Q242: the contract-1 Opus fallback's changed list is gated against setup's changed_digest line too (as the codex relay
+// and the contract-2 fallback are): a list that is not git's, or a missing or malformed digest, BLOCKS at review, before
+// files/deleted or any result is built. Here setup's line is stood in for by the digest of the true list.
+test('contract 1: the Opus fallback\'s changed list must match setup\'s changed_digest; any other list or digest BLOCKS, a copied whole line PASSes', async () => {
+  const L = [{ status: 'M', path: 'app.js' }, { status: 'A', path: 'new.js' }, { status: 'A', path: 'lib/a.js' }, { status: 'D', path: 'old.js' }, { status: 'M', path: 'lib/b.js' }, { status: 'A', path: 'lib/c.js' }];
+  const D = relayDigest(L);
+  const opusReply = (list, digest) => ({ findings: [], head_sha: sha, changed: list, ...(digest === undefined ? {} : { changed_digest: digest }) });
+  const tail = [{ verdict: 'ERROR', blocking: [], codex_available: false }, { verdict: 'PASS', blocking: [] }, suitePass];
+  const fb = (reply, opts = {}) => run('build', { ...buildArgs, review_fallback: 'opus-high' }, [work, { ...unavailable, head_sha: '', changed: [], changed_digest: '' }, reply, ...tail], opts);
+  const NC = { nonConforming: ['opus review 1 (codex unavailable)'] };
+  const cases = [
+    ['shortened', opusReply(L.slice(0, -2), D)],
+    ['a path added', opusReply([...L, { status: 'A', path: 'extra.js' }], D)],
+    ['a status changed', opusReply(L.map((x, i) => (i === 0 ? { ...x, status: 'D' } : x)), D)],
+    ['a path that appears twice', opusReply([...L, L[2]], D)],
+    ['a status given as an array', opusReply(L.map((x, i) => (i === 0 ? { ...x, status: [x.status] } : x)), D), NC],
+    ['changed_digest missing', opusReply(L, undefined), NC],
+    ['changed_digest empty', opusReply(L, '')],
+    ['changed_digest with a 63-hex sha256', opusReply(L, `6 ${'a'.repeat(63)}`)],
+    ['changed_digest in uppercase hex', opusReply(L, D.toUpperCase())],
+  ];
+  for (const [name, reply, opts] of cases) {
+    const { result, calls } = await fb(reply, opts);
+    assert.equal(result.status, 'BLOCKED', `${name}: ${JSON.stringify(result).slice(0, 800)}`);
+    assert.equal(result.stage, 'review', name);
+    assert.match(JSON.stringify(result), /changed/, name);
+    assert.ok(!('files' in result) && !('deleted' in result), `${name}: no files/deleted are reported from an unchecked list`);
+    assert.equal(calls.length, 3, `${name}: nothing ran after the review`);
+  }
+  const ok = await fb(opusReply(L, `changed_digest: ${D}`));
+  assert.equal(ok.result.status, 'PASS', JSON.stringify(ok.result).slice(0, 800));
+  assert.deepEqual([...ok.result.files, ...ok.result.deleted].sort(), L.map(x => x.path).sort());
+  const p = ok.calls[2];
+  assert.ok(p.options.schema.required.includes('changed_digest'), 'changed_digest is a required field of the contract-1 Opus reply');
+  assert.match(p.prompt, /Also report changed_digest/, 'the contract-1 Opus reviewer gets the digest note');
+});
+
 test('when codex is unavailable and review_fallback is opus-high, build reviews and security-checks with Opus high', async () => {
   const opusReview = { verdict: 'PASS', confirmed_findings: [], head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], verdict_reasons: [], other_findings: [], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null };
   const { result, calls } = await run('build', { ...buildArgs, review_fallback: 'opus-high' },
