@@ -346,7 +346,8 @@ const FB_RECORD_NOTE = 'Then record your review yourself, once, after cleanup, i
   'write-json.js refused with "stdin is not strict JSON" (it then wrote nothing), correct the reply file with the Write tool and run the record ' +
   'block one more time, unchanged. Never retry after it printed { path, sha256 }, after any other refusal, or a second time. Your answer is then ' +
   'ONLY record_path and record_sha256, exactly the path and sha256 it printed (and, only when your answer\'s schema has a `changed` field, changed: the changed ' +
-  'array of your reply, every entry as it is; the workflow matches it to the record); the workflow reads your review from the record. If setup or cleanup ' +
+  'array of your reply, every entry as it is, and changed_digest: the two values after "changed_digest: " on the line setup printed; the workflow ' +
+  'matches the list to the record and to git); the workflow reads your review from the record. If setup or cleanup ' +
   'failed, or write-json.js refused the record and no retry is left, return blocked=true with the output in note and record_path and record_sha256 null.'
 const FB_ACK = { type: 'object', properties: { record_path: NULLABLE, record_sha256: NULLABLE, blocked: { type: 'boolean' }, note: { type: 'string' } },
   required: ['record_path', 'record_sha256'] }
@@ -354,8 +355,10 @@ const FB_ACK = { type: 'object', properties: { record_path: NULLABLE, record_sha
 // as { count, sha256 } (write-json.js changedDigest; Q238: a 757-path list made its line ~89 KB and the low-effort relay
 // returned a summary, so the stage BLOCKED on a correct record), so the list the workflow gates is the reviewer's answer,
 // accepted only when the digest computed here equals the one --check derived from the record on disk (fbReply).
+// Q241: it also answers setup's changed_digest line, and fbReply gates the list against git's digest too, not only
+// against the record's (a reviewer that shortened its reply and its answer the same way passed the record check alone).
 const fbAck = schema => (schema.properties && schema.properties.changed
-  ? { ...FB_ACK, properties: { ...FB_ACK.properties, changed: schema.properties.changed }, required: [...FB_ACK.required, 'changed'] } : FB_ACK)
+  ? { ...FB_ACK, properties: { ...FB_ACK.properties, changed: schema.properties.changed, changed_digest: { type: 'string' } }, required: [...FB_ACK.required, 'changed', 'changed_digest'] } : FB_ACK)
 // SHA-256 (FIPS 180-4) of a string's UTF-8 bytes: a workflow script has no crypto module. A lone (unpaired) surrogate
 // encodes as U+FFFD (EF BF BD), exactly as Node's Buffer.from(str, 'utf8') in write-json.js changedDigest encodes it.
 function sha256Utf8(str) {
@@ -405,6 +408,15 @@ function sha256Utf8(str) {
 const CHANGED_STATUS = /^[A-Z][0-9]{0,3}$/
 const CHANGED_PATH = /^[^\r\n]{1,4096}$/
 const changedDigest = list => ({ count: list.length, sha256: sha256Utf8(list.map(c => `${c.status}\t${c.path}`).sort().join('\n')) })
+// The changed_digest a relay or reviewer copied from setup's "changed_digest: <count> <sha256>" line (Q240, Q241): the
+// two values, or the whole line copied with its "changed_digest:" prefix; anything else (missing, empty, a short or
+// uppercase sha256) is null. Trust model: like head_sha, the digest reaches the workflow as the agent's copy of a line a
+// deterministic setup printed. It catches a list that was truncated, padded or mis-copied, which is the failure seen;
+// it does not stop an agent that deliberately recomputes the digest of a list it altered.
+const parseChangedDigest = v => {
+  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof v === 'string' ? v.trim().replace(/^changed_digest:[ \t]*/, '') : '')
+  return m ? { count: Number(m[1]), sha256: m[2] } : null
+}
 const changedError = (digest, list) => {
   if (!digest || typeof digest !== 'object' || !Number.isInteger(digest.count) || !/^[0-9a-f]{64}$/.test(digest.sha256 || '')) return 'the check printed no { count, sha256 } digest of changed'
   if (!Array.isArray(list)) return 'the reviewer answered no changed list'
@@ -438,7 +450,12 @@ const fbReply = (w, file, ack) => {
   if (r.blocked === true) return { ...r, reason: `the fallback reviewer reported blocked; its note is in ${file}` }
   if (!('changed' in r)) return r
   const bad = changedError(r.changed, ack && ack.changed)
-  return bad ? { blocked: true, reason: `the fallback review record ${file} did not check: ${bad}` } : { ...r, changed: ack.changed.map(c => ({ status: c.status, path: c.path })) }
+  if (bad) return { blocked: true, reason: `the fallback review record ${file} did not check: ${bad}` }
+  const git = parseChangedDigest(ack.changed_digest)
+  if (!git) return { blocked: true, reason: `the fallback reviewer answered no changed_digest (a count and a sha256) from setup for ${file}; got ${JSON.stringify(ack.changed_digest)}` }
+  const vsGit = changedError(git, ack.changed)
+  return vsGit ? { blocked: true, reason: `the fallback reviewer's changed list is not git's (setup changed_digest ${git.count} ${git.sha256}): ${vsGit}` }
+    : { ...r, changed: ack.changed.map(c => ({ status: c.status, path: c.path })) }
 }
 // --- end of the review relay block
 // The final-review relay uses the same schema as design's and build's review relays, plus the head it read first.

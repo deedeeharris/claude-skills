@@ -354,7 +354,8 @@ const FB_RECORD_NOTE = 'Then record your review yourself, once, after cleanup, i
   'write-json.js refused with "stdin is not strict JSON" (it then wrote nothing), correct the reply file with the Write tool and run the record ' +
   'block one more time, unchanged. Never retry after it printed { path, sha256 }, after any other refusal, or a second time. Your answer is then ' +
   'ONLY record_path and record_sha256, exactly the path and sha256 it printed (and, only when your answer\'s schema has a `changed` field, changed: the changed ' +
-  'array of your reply, every entry as it is; the workflow matches it to the record); the workflow reads your review from the record. If setup or cleanup ' +
+  'array of your reply, every entry as it is, and changed_digest: the two values after "changed_digest: " on the line setup printed; the workflow ' +
+  'matches the list to the record and to git); the workflow reads your review from the record. If setup or cleanup ' +
   'failed, or write-json.js refused the record and no retry is left, return blocked=true with the output in note and record_path and record_sha256 null.'
 const FB_ACK = { type: 'object', properties: { record_path: NULLABLE, record_sha256: NULLABLE, blocked: { type: 'boolean' }, note: { type: 'string' } },
   required: ['record_path', 'record_sha256'] }
@@ -362,8 +363,10 @@ const FB_ACK = { type: 'object', properties: { record_path: NULLABLE, record_sha
 // as { count, sha256 } (write-json.js changedDigest; Q238: a 757-path list made its line ~89 KB and the low-effort relay
 // returned a summary, so the stage BLOCKED on a correct record), so the list the workflow gates is the reviewer's answer,
 // accepted only when the digest computed here equals the one --check derived from the record on disk (fbReply).
+// Q241: it also answers setup's changed_digest line, and fbReply gates the list against git's digest too, not only
+// against the record's (a reviewer that shortened its reply and its answer the same way passed the record check alone).
 const fbAck = schema => (schema.properties && schema.properties.changed
-  ? { ...FB_ACK, properties: { ...FB_ACK.properties, changed: schema.properties.changed }, required: [...FB_ACK.required, 'changed'] } : FB_ACK)
+  ? { ...FB_ACK, properties: { ...FB_ACK.properties, changed: schema.properties.changed, changed_digest: { type: 'string' } }, required: [...FB_ACK.required, 'changed', 'changed_digest'] } : FB_ACK)
 // SHA-256 (FIPS 180-4) of a string's UTF-8 bytes: a workflow script has no crypto module. A lone (unpaired) surrogate
 // encodes as U+FFFD (EF BF BD), exactly as Node's Buffer.from(str, 'utf8') in write-json.js changedDigest encodes it.
 function sha256Utf8(str) {
@@ -413,6 +416,15 @@ function sha256Utf8(str) {
 const CHANGED_STATUS = /^[A-Z][0-9]{0,3}$/
 const CHANGED_PATH = /^[^\r\n]{1,4096}$/
 const changedDigest = list => ({ count: list.length, sha256: sha256Utf8(list.map(c => `${c.status}\t${c.path}`).sort().join('\n')) })
+// The changed_digest a relay or reviewer copied from setup's "changed_digest: <count> <sha256>" line (Q240, Q241): the
+// two values, or the whole line copied with its "changed_digest:" prefix; anything else (missing, empty, a short or
+// uppercase sha256) is null. Trust model: like head_sha, the digest reaches the workflow as the agent's copy of a line a
+// deterministic setup printed. It catches a list that was truncated, padded or mis-copied, which is the failure seen;
+// it does not stop an agent that deliberately recomputes the digest of a list it altered.
+const parseChangedDigest = v => {
+  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof v === 'string' ? v.trim().replace(/^changed_digest:[ \t]*/, '') : '')
+  return m ? { count: Number(m[1]), sha256: m[2] } : null
+}
 const changedError = (digest, list) => {
   if (!digest || typeof digest !== 'object' || !Number.isInteger(digest.count) || !/^[0-9a-f]{64}$/.test(digest.sha256 || '')) return 'the check printed no { count, sha256 } digest of changed'
   if (!Array.isArray(list)) return 'the reviewer answered no changed list'
@@ -450,7 +462,12 @@ const fbReply = (w, file, ack) => {
   if (r.blocked === true) return { ...r, reason: `the fallback reviewer reported blocked; its note is in ${file}` }
   if (!('changed' in r)) return r
   const bad = changedError(r.changed, ack && ack.changed)
-  return bad ? { blocked: true, reason: `the fallback review record ${file} did not check: ${bad}` } : { ...r, changed: ack.changed.map(c => ({ status: c.status, path: c.path })) }
+  if (bad) return { blocked: true, reason: `the fallback review record ${file} did not check: ${bad}` }
+  const git = parseChangedDigest(ack.changed_digest)
+  if (!git) return { blocked: true, reason: `the fallback reviewer answered no changed_digest (a count and a sha256) from setup for ${file}; got ${JSON.stringify(ack.changed_digest)}` }
+  const vsGit = changedError(git, ack.changed)
+  return vsGit ? { blocked: true, reason: `the fallback reviewer's changed list is not git's (setup changed_digest ${git.count} ${git.sha256}): ${vsGit}` }
+    : { ...r, changed: ack.changed.map(c => ({ status: c.status, path: c.path })) }
 }
 // --- end of the review relay block
 // The review relay copies result.json field by field, plus the head it pinned and git's list of changed paths.
@@ -851,15 +868,15 @@ function scopePrep(dir) {
 // under-reporting files/deleted to E_SCOPE. node, never sort(1): the order must be JavaScript's, whatever the locale.
 const CHANGED_DIGEST_CMD = `node -e 'const l=require("fs").readFileSync(0,"utf8").split("\\n").filter(x=>x!=="");` +
   `process.stdout.write("changed_digest: "+l.length+" "+require("crypto").createHash("sha256").update(l.sort().join("\\n"),"utf8").digest("hex")+"\\n")'`
-const codexDigestNote = 'Also report changed_digest: exactly the two values after "changed_digest: " on the line setup printed (a count and a 64-hex sha256, ' +
+const digestNote = 'Also report changed_digest: exactly the two values after "changed_digest: " on the line setup printed (a count and a 64-hex sha256, ' +
   'separated by one space). Report changed in full, every line after changed:, never shortened or summarised: the workflow checks the list against that digest.\n'
 // The codex reply's changed list, accepted only when it matches the changed_digest line setup printed (Q240).
 const codexChanged = reply => {
   if (!reply || reply.blocked) return reply
-  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof reply.changed_digest === 'string' ? reply.changed_digest.trim() : '')
-  if (!m) return gateBlocked(reply, `relay inconsistency: no changed_digest (a count and a sha256) for the changed list; got ${JSON.stringify(reply.changed_digest)}`)
-  const bad = changedError({ count: Number(m[1]), sha256: m[2] }, reply.changed)
-  return bad ? gateBlocked(reply, `relay inconsistency: the relayed changed list is not git's (changed_digest ${m[1]} ${m[2]}): ${bad.replace("the reviewer's", 'the relayed')}`) : reply
+  const d = parseChangedDigest(reply.changed_digest)
+  if (!d) return gateBlocked(reply, `relay inconsistency: no changed_digest (a count and a sha256) for the changed list; got ${JSON.stringify(reply.changed_digest)}`)
+  const bad = changedError(d, reply.changed)
+  return bad ? gateBlocked(reply, `relay inconsistency: the relayed changed list is not git's (changed_digest ${d.count} ${d.sha256}): ${bad.replace("the reviewer's", 'the relayed')}`) : reply
 }
 const scopeNote = dir => 'Report head_sha (the head_sha: line setup printed; it pins the head, and every later step uses it, never HEAD) and changed ' +
   `(every line setup printed after changed:, a status letter and a repo-relative path). The checkout ${dir}/wt holds the whole change ${base}..head_sha as uncommitted edits.\n`
@@ -876,12 +893,12 @@ async function review(round) {
     relaySteps({ setup: ['set -e', gpProbe(true), gpFresh(out), scopePrep(out)].join('\n'), start: gpStart(cmd, out),
       poll: gpPoll(`${q(out)}/implementation-*/result.json`), cleanup: [gpStop(out), gpUnwt(out + '/wt'), gpList(out, 'implementation')].join('\n'),
       minutes: Math.ceil(TIMEOUT_S * 6 / 60) + 5 }) +
-    `${scopeNote(out)}${codexDigestNote}${relayRead(out, 'implementation')}\n- ${RULES}`,
+    `${scopeNote(out)}${digestNote}${relayRead(out, 'implementation')}\n- ${RULES}`,
     { label: `codex review ${round}`, phase: 'Review', schema: RELAY, effort: 'low' }),
   () => agent(
     `${opusRole(`are the independent implementation reviewer of the CHANGE`)} ` +
     `Do not change the work branch.\n${fallbackSteps(['set -e', gpFresh(fb), scopePrep(fb), ...fbInputs(fb)].join('\n'), [gpUnwt(fb + '/wt'), gpList(fb)].join('\n'),
-      C2 ? fbRecord(WRITE_JSON, fb + '/fallback-review.json', 'implementation', schema) : null)}${scopeNote(fb)}` +
+      C2 ? fbRecord(WRITE_JSON, fb + '/fallback-review.json', 'implementation', schema) : null)}${scopeNote(fb)}${C2 ? digestNote : ''}` +
     `Review the change as it stands in that checkout (git -C ${q(fb + '/wt')} diff --cached is the whole change ${base}..head_sha; read any other file there for context) for correctness bugs, ` +
     `missing or broken acceptance behaviour from ${target}, and unsafe code. Report findings ONLY in that change. ` +
     `${parityNote('implementation')}${chargeText}\n- ${RULES}`,

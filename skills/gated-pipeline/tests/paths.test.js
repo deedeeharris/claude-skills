@@ -170,7 +170,10 @@ function opus(reply) {
     const headSha = (setup.stdout.match(/^head_sha: ([0-9a-f]{40})$/m) || [])[1];
     const changed = setup.stdout.includes('\nchanged:\n') ? setup.stdout.split('\nchanged:\n')[1].trim().split('\n').map(l => ({ status: l.split('\t')[0], path: l.split('\t')[1] })) : undefined;
     const value = typeof reply === 'function' ? reply({ headSha, changed }) : reply;
-    return hasRecord(prompt) ? fallbackRecord(prompt, value) : value;
+    // Q241: an implementation reviewer also answers setup's changed_digest line, copied as printed.
+    const ack = hasRecord(prompt) ? fallbackRecord(prompt, value) : null;
+    const changedDigest = (setup.stdout.match(/^changed_digest: (\d+ [0-9a-f]{64})$/m) || [])[1];
+    return ack ? { ...ack, ...(ack.changed ? { changed_digest: changedDigest } : {}) } : value;
   };
 }
 function sh(body, cwd, env) {
