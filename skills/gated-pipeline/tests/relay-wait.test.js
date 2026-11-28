@@ -392,7 +392,7 @@ describe('relay blocks executed against the real runner and the fake codex', { c
         const b = gpBlocks(prompt, ['setup', 'cleanup']);
         const setup = await bash(b.setup, envWithout());
         traces.reviewFb = { setup };
-        const reply = { findings: [], head_sha: setupHead({ setup }), changed: setupChanged({ setup }) };
+        const reply = { findings: [], head_sha: setupHead({ setup }), changed: setupChanged({ setup }), changed_digest: setupDigest({ setup }) };
         assert.equal(fs.readFileSync(path.join(fx.runDir, 'review-1-opus', 'wt', 'new.js'), 'utf8'), 'module.exports = 3;\n', 'the fallback checkout holds the change');
         traces.reviewFb.cleanup = await bash(b.cleanup, envWithout());
         return reply;

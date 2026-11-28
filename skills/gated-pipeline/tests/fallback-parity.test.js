@@ -193,9 +193,9 @@ const UNAVAILABLE = { verdict: 'ERROR', verdict_reasons: [], findings: [], model
 const STOP = { blocked: true, blocked_reason: 'the parity test stops after the first revise/fix prompt', summary: 'stopped', path: '', files_changed: [], commit: '' };
 const freeze = { blocked: false, spec_sha256: 'd'.repeat(64), manifest_sha256: digest };
 const work = { blocked: false, summary: 'done', files_changed: ['app.js'], commit: sha, base_commit: base };
-const changed = { head_sha: sha, changed: [{ status: 'M', path: 'app.js' }] };
-// The codex relay also copies setup's changed_digest line (Q240); the Opus reviewer's reply has no such field.
-const codexChanged = { ...changed, changed_digest: require('./helpers/script-stub').relayDigest(changed.changed) };
+// The Opus reviewer (contract 1) and the codex relay both copy setup's changed_digest line with the list (Q240-Q242).
+const changed = { head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: require('./helpers/script-stub').relayDigest([{ status: 'M', path: 'app.js' }]) };
+const codexChanged = changed;
 const suitePass = { passed: true, counts: '3 passed', failures: [], completed: true, other_failures: [], log_path: '/state/build/suite-1.txt', log_sha256: digest, ...pinned };
 const preflight = { passed: true, manifest_sha256: digest, spec_sha256: 'd'.repeat(64), reviewed_sha: sha };
 const proofs = { blocked: false, ledger_path: '/state/verify/acceptance-ledger.json', ...pinned };

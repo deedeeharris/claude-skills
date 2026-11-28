@@ -422,7 +422,7 @@ const changedDigest = list => ({ count: list.length, sha256: sha256Utf8(list.map
 // deterministic setup printed. It catches a list that was truncated, padded or mis-copied, which is the failure seen;
 // it does not stop an agent that deliberately recomputes the digest of a list it altered.
 const parseChangedDigest = v => {
-  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof v === 'string' ? v.trim().replace(/^changed_digest:[ \t]*/, '') : '')
+  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof v === 'string' ? v.trim().replace(/^changed_digest:[ \t]?/, '') : '')
   return m ? { count: Number(m[1]), sha256: m[2] } : null
 }
 const changedError = (digest, list) => {
@@ -878,6 +878,16 @@ const codexChanged = reply => {
   const bad = changedError(d, reply.changed)
   return bad ? gateBlocked(reply, `relay inconsistency: the relayed changed list is not git's (changed_digest ${d.count} ${d.sha256}): ${bad.replace("the reviewer's", 'the relayed')}`) : reply
 }
+// Contract 1 (Q242): the Opus fallback answers its reply directly (no record step), so its reply also carries setup's
+// changed_digest line and v1Changed gates its changed list against it, as codexChanged does for the codex relay.
+const V1_OPUS_REVIEW = schema => ({ ...schema, properties: { ...schema.properties, changed_digest: { type: 'string' } }, required: [...schema.required, 'changed_digest'] })
+const v1Changed = reply => {
+  if (!reply || reply.blocked) return reply
+  const d = parseChangedDigest(reply.changed_digest)
+  if (!d) return { ...reply, blocked: true, reason: `the fallback reviewer answered no changed_digest (a count and a sha256) from setup; got ${JSON.stringify(reply.changed_digest)}` }
+  const bad = changedError(d, reply.changed)
+  return bad ? { ...reply, blocked: true, reason: `the fallback reviewer's changed list is not git's (setup changed_digest ${d.count} ${d.sha256}): ${bad}` } : reply
+}
 const scopeNote = dir => 'Report head_sha (the head_sha: line setup printed; it pins the head, and every later step uses it, never HEAD) and changed ' +
   `(every line setup printed after changed:, a status letter and a repo-relative path). The checkout ${dir}/wt holds the whole change ${base}..head_sha as uncommitted edits.\n`
 
@@ -898,12 +908,12 @@ async function review(round) {
   () => agent(
     `${opusRole(`are the independent implementation reviewer of the CHANGE`)} ` +
     `Do not change the work branch.\n${fallbackSteps(['set -e', gpFresh(fb), scopePrep(fb), ...fbInputs(fb)].join('\n'), [gpUnwt(fb + '/wt'), gpList(fb)].join('\n'),
-      C2 ? fbRecord(WRITE_JSON, fb + '/fallback-review.json', 'implementation', schema) : null)}${scopeNote(fb)}${C2 ? digestNote : ''}` +
+      C2 ? fbRecord(WRITE_JSON, fb + '/fallback-review.json', 'implementation', schema) : null)}${scopeNote(fb)}${digestNote}` +
     `Review the change as it stands in that checkout (git -C ${q(fb + '/wt')} diff --cached is the whole change ${base}..head_sha; read any other file there for context) for correctness bugs, ` +
     `missing or broken acceptance behaviour from ${target}, and unsafe code. Report findings ONLY in that change. ` +
     `${parityNote('implementation')}${chargeText}\n- ${RULES}`,
-    { label: `opus review ${round} (${OPUS_TAG})`, phase: 'Review', schema: C2 ? fbAck(schema) : schema, model: 'opus', effort: 'high' }).then(async f => {
-    if (!C2) return gateFallback('implementation', f)
+    { label: `opus review ${round} (${OPUS_TAG})`, phase: 'Review', schema: C2 ? fbAck(schema) : V1_OPUS_REVIEW(schema), model: 'opus', effort: 'high' }).then(async f => {
+    if (!C2) return gateFallback('implementation', v1Changed(f))
     const rd = await recordFallback({ step: 'implementation', round, dir: fb, ack: f, inputs: true, schema, ph: 'Review', label: `review ${round}` })
     rec = rd.entry || null
     return gateFallback('implementation', rd.reply)

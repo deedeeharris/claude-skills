@@ -197,6 +197,8 @@ const buildArgs = {
 };
 const work = { blocked: false, summary: 'done', files_changed: ['app.js'], commit: sha, base_commit: base };
 const { relayDigest } = require('./helpers/script-stub');
+// The changed_digest every reply carrying git's one-path list copies from setup (Q240-Q242).
+const APP_DIGEST = relayDigest([{ status: 'M', path: 'app.js' }]);
 const codeReview = { verdict: 'PASS', confirmed_findings: [], head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: relayDigest([{ status: 'M', path: 'app.js' }]), verdict_reasons: [], other_findings: [], codex_available: true, findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null };
 const secPass = { verdict: 'PASS', blocking: [], codex_available: true };
 const suitePass = { passed: true, counts: '3 passed', failures: [], completed: true, other_failures: [], log_path: '/state/build/suite-1.txt', log_sha256: digest, ...pinned };
@@ -307,7 +309,7 @@ test('when design round 1 is an Opus fallback and round 2 a codex PASS, the resu
 });
 
 test('when build round 1 is an Opus fallback and round 2 a codex PASS, the result still discloses the Opus round', async () => {
-  const opusFail = { findings: [{ ...opusFinding, iso_property: null }], head_sha: sha, changed: [{ status: 'M', path: 'app.js' }] };
+  const opusFail = { findings: [{ ...opusFinding, iso_property: null }], head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: APP_DIGEST };
   const { result, calls } = await run('build', { ...buildArgs, review_fallback: 'opus-high' },
     [work, { ...unavailable, head_sha: '', changed: [], changed_digest: '' }, opusFail, work, codeReview, secPass, suitePass]);
   assert.equal(result.status, 'PASS');
@@ -403,7 +405,7 @@ test('contract 1: the Opus fallback\'s changed list must match setup\'s changed_
 });
 
 test('when codex is unavailable and review_fallback is opus-high, build reviews and security-checks with Opus high', async () => {
-  const opusReview = { verdict: 'PASS', confirmed_findings: [], head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], verdict_reasons: [], other_findings: [], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null };
+  const opusReview = { verdict: 'PASS', confirmed_findings: [], head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: APP_DIGEST, verdict_reasons: [], other_findings: [], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null };
   const { result, calls } = await run('build', { ...buildArgs, review_fallback: 'opus-high' },
     [work, { ...unavailable, head_sha: '', changed: [], changed_digest: '' }, opusReview, { verdict: 'ERROR', blocking: [], codex_available: false }, { verdict: 'PASS', blocking: [] }, suitePass]);
   assert.equal(result.status, 'PASS');
@@ -463,7 +465,7 @@ test('fallback parity: a lone non-ISO design MAJOR goes to a PRD revise round; a
 });
 
 test('fallback parity: build blocks on a verified MAJOR, sends a 0.5-0.8 MAJOR to a fix round, passes MINOR', async () => {
-  const head = { head_sha: sha, changed: [{ status: 'M', path: 'app.js' }] };
+  const head = { head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: APP_DIGEST };
   const opusReview = findings => ({ findings, ...head });
   const minor = await run('build', { ...buildArgs, review_fallback: 'opus-high' },
     [work, { ...unavailable, head_sha: '', changed: [], changed_digest: '' }, opusReview(minorOnly.findings), secPass, suitePass]);
@@ -522,7 +524,7 @@ test('build: codex and fallback security prompts name OWASP API Security Top 10 
   const args = { ...buildArgs, security_docs: secDocs, security_checklist: checklist };
   const viaCodex = await run('build', args, [work, codeReview, secPass, suitePass]);
   assert.equal(viaCodex.result.status, 'PASS');
-  const opusReview = { verdict: 'PASS', confirmed_findings: [], head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], verdict_reasons: [], other_findings: [], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null };
+  const opusReview = { verdict: 'PASS', confirmed_findings: [], head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: APP_DIGEST, verdict_reasons: [], other_findings: [], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null };
   const viaOpus = await run('build', { ...args, review_fallback: 'opus-high' },
     [work, { ...unavailable, head_sha: '', changed: [], changed_digest: '' }, opusReview, { verdict: 'ERROR', blocking: [], codex_available: false }, { verdict: 'PASS', blocking: [] }, suitePass]);
   assert.equal(viaOpus.result.status, 'PASS');

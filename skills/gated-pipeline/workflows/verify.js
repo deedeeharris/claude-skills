@@ -414,7 +414,7 @@ const changedDigest = list => ({ count: list.length, sha256: sha256Utf8(list.map
 // deterministic setup printed. It catches a list that was truncated, padded or mis-copied, which is the failure seen;
 // it does not stop an agent that deliberately recomputes the digest of a list it altered.
 const parseChangedDigest = v => {
-  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof v === 'string' ? v.trim().replace(/^changed_digest:[ \t]*/, '') : '')
+  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof v === 'string' ? v.trim().replace(/^changed_digest:[ \t]?/, '') : '')
   return m ? { count: Number(m[1]), sha256: m[2] } : null
 }
 const changedError = (digest, list) => {
