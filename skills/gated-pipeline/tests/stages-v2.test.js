@@ -1115,6 +1115,53 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
     }
   });
 
+  // Q240: the codex review relay copies git's changed list as a structured field. A shortened but valid array used to
+  // pass silently (files/deleted under-reported, E_SCOPE saw only the relayed paths). Setup now prints
+  // changed_digest: <count> <sha256> over the sorted "<status>\t<path>" lines, the relay copies it, and the workflow gates
+  // the relayed list against it. The digest here comes from running the real setup line of the prompt.
+  const setupDigest = prompt => {
+    const setup = (/```gp-exec setup\n([\s\S]*?)\n```/.exec(prompt) || [])[1] || '';
+    const h = (/^H=\$\(.*\)$/m.exec(setup) || [])[0];
+    const line = (/^.*changed_digest:.*$/m.exec(setup) || [])[0];
+    if (!h || !line) return null;
+    const r = spawnSync('bash', ['-c', `set -e\n${h}\n${line}`], { encoding: 'utf8', env: cleanEnv() });
+    assert.equal(r.status, 0, r.stderr);
+    return (/^changed_digest: (\d+ [0-9a-f]{64})$/m.exec(r.stdout) || [])[1] || null;
+  };
+  const codexBig = (c, runDir, edit = l => l) => (prompt, o, calls) => {
+    const reply = codexReview(c, path.join(runDir, 'review-1'), 1)(prompt, o, calls);
+    return { ...reply, changed: edit(reply.changed), changed_digest: setupDigest(prompt) };
+  };
+  test('codex relay (Q240): a 757-path codex change relayed with its setup digest PASSes and the build gates every path', async (t) => {
+    const c = frozenRepo(t);
+    const files = bigFiles();
+    const runDir = freshRun(c, 'build');
+    const b = await buildV2(c, { runDir, files, table: { 'codex review 1': codexBig(c, runDir) } });
+    assert.equal(b.result.status, 'PASS', JSON.stringify(b.result).slice(0, 1500));
+    assert.deepEqual([...b.result.files].sort(), Object.keys(files).sort());
+    const p = b.calls.find(x => x.options.label === 'codex review 1');
+    assert.match(p.prompt, /changed_digest/, 'the relay is told to report changed_digest');
+    assert.ok(p.options.schema.required.includes('changed_digest'), 'changed_digest is a required relay field');
+  });
+
+  test('codex relay (Q240): a relayed changed list that differs from git\'s in any path BLOCKS the stage', async (t) => {
+    const cases = {
+      'shortened (a valid array, the last 10 paths dropped)': l => l.slice(0, -10),
+      'a path added': l => [...l, { status: 'A', path: 'src/not-in-the-change.js' }],
+      'a path renamed': l => l.map((x, i) => (i === 5 ? { ...x, path: x.path + '.bak' } : x)),
+      'a status changed': l => l.map((x, i) => (i === 0 ? { ...x, status: 'D' } : x)),
+    };
+    for (const [name, edit] of Object.entries(cases)) {
+      const c = frozenRepo(t);
+      const runDir = freshRun(c, 'build');
+      const b = await buildV2(c, { runDir, files: bigFiles(), table: { 'codex review 1': codexBig(c, runDir, edit) } });
+      assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
+      assert.match(JSON.stringify(b.result), /changed/, name);
+      assert.ok(!labels(b.calls).includes('suite 1'), `${name}: nothing ran after the unmatched list`);
+      assert.ok(!labels(b.calls).includes('fix 1'), `${name}: nothing went to a fixer`);
+    }
+  });
+
   // reviews.reviewer: opus-high (the either/or reviewer choice): every review runs with Opus directly, no codex relay at all,
   // labelled "claude-opus-high (configured reviewer)"; completion accepts it, says cross_family false and fallback_used false.
   test('reviewer opus-high: build and verify run no codex relay; Opus reviews are labelled configured reviewer; completion and land pass with cross_family false, fallback_used false', async (t) => {
