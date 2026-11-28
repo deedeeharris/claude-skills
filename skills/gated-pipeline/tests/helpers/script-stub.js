@@ -58,7 +58,8 @@ function fallbackRecord(prompt, reply, { cwd, env } = {}) {
   const r = spawnSync('bash', ['-c', m[1]], { cwd, env: env || cleanEnv(), encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`the fallback record block exited ${r.status}: ${r.stdout}${r.stderr}`);
   const w = JSON.parse(r.stdout.trim().split('\n').pop());
-  return { record_path: w.path, record_sha256: w.sha256 };
+  // A reply that carries changed is answered with that list too (fbAck): the workflow matches it to the record's digest.
+  return { record_path: w.path, record_sha256: w.sha256, ...(reply && Array.isArray(reply.changed) ? { changed: reply.changed } : {}) };
 }
 
 module.exports = { gpExecBlocks, runBlocks, scriptStep, fallbackRecord, MOCKED };

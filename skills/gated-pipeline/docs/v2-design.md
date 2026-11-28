@@ -335,7 +335,9 @@ Diagnostics are sorted (path, code, rule) so output is deterministic.
   the record schema on stdin (strict JSON, exact keys, the gate kind, the label, `reply` in the
   review schema) and prints `{ path, sha256, verdict_inputs }`: only what the verdict rule reads,
   derived from the file (per finding `id` F<n>/B<n>, `severity`, `confidence`, `iso_property`;
-  `verdict`, `blocked`, `head_sha`, `changed` and the pinned git state), never a title, detail,
+  `verdict`, `blocked`, `head_sha`, the pinned git state, and `changed` only as a fixed-size
+  `{ count, sha256 }` digest of its sorted `<status>\t<path>` lines; the list itself the workflow
+  takes from the reviewer's answer and gates only when its own digest of it matches), never a title, detail,
   location, note or other review text, because the agent that runs the step returns its stdout
   and an agent carrying another model's review text is refused the same way. The workflow gates
   those verdict inputs, results carry the record's `record_path` and `record_sha256` in place of

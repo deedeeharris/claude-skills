@@ -182,7 +182,7 @@ async function buildV2(c, opts = {}) {
     }),
     ...(opts.table || {}),
   };
-  const { result, calls } = await run('build', buildArgs(c, runDir, opts.args), many(responder(table)), opts.source ? { source: opts.source } : {});
+  const { result, calls } = await run('build', buildArgs(c, runDir, opts.args), many(responder(table)), { ...(opts.source ? { source: opts.source } : {}), ...(opts.runOpts || {}) });
   const file = path.join(c.root, `build-result-${runCount}.json`);
   fs.writeFileSync(file, JSON.stringify(result, null, 2) + '\n');
   return { result, calls, path: file, runDir };
@@ -937,7 +937,10 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       gpBlocks(p, ['setup', 'cleanup', 'record']);
       assert.match(p, /^Reply file: \S+\/fallback-reply\.json$/m, `${label}: the reviewer writes its own reply to the reply file`);
       assert.doesNotMatch(p, /GP_REPLY|<<'GP_JSON'/, `${label}: no reply is spliced into a shell heredoc`);
-      assert.deepEqual(b.calls.find(x => x.options.label === label).options.schema.required.slice().sort(), ['record_path', 'record_sha256'], `${label}: it returns only the record path and hash`);
+      // Q238: the implementation reviewer also answers its reply's changed list (git's paths, no review text), gated only
+      // when it matches the record's digest; every other reviewer answers only the record path and hash.
+      const keys = label.startsWith('opus review') ? ['changed', 'record_path', 'record_sha256'] : ['record_path', 'record_sha256'];
+      assert.deepEqual(b.calls.find(x => x.options.label === label).options.schema.required.slice().sort(), keys, `${label}: it returns only the record path and hash${keys.length > 2 ? ' and the changed list' : ''}`);
     }
     for (const x of b.calls.filter(x => !/^opus /.test(x.options.label))) {
       assert.ok(!x.prompt.includes(TOK), `${x.options.label}: no other prompt carries the reviewer's reply`);
@@ -1065,6 +1068,50 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
       assert.match(JSON.stringify(b.result), /did not check/, name);
       assert.ok(!labels(b.calls).includes('suite 1'), `${name}: nothing ran after the misreported check`);
+    }
+  });
+
+  // Q238: a build lane whose change had 757 paths (744 walk PNGs) BLOCKED at the record step although its record and
+  // hash were right: --check printed the whole changed list (~89 KB) and the low-effort relay handed back a ~2 KB
+  // summary, so no --check line matched. The relay below models that: it returns at most 2 KB of stdout. --check now
+  // prints changed as { count, sha256 }; the list the build gates is the reviewer's own answer, accepted only when its
+  // digest equals the record's. A list that differs from the record's in any path still BLOCKS.
+  const BIG = 757;
+  const bigFiles = () => {
+    const files = { ...IMPL_FILES };
+    for (let i = 0; Object.keys(files).length < BIG; i++) files[`src/walk/frame-${String(i).padStart(4, '0')}.png`] = `png ${i}\n`;
+    return files;
+  };
+  const twoKbRelay = () => scriptStep(r => ({ exit_code: r.exit_code, stdout: r.stdout.length > 2048 ? r.stdout.slice(0, 1900) + '\n[... output summarised ...]' : r.stdout }));
+  test('fallback record (Q238): a 757-path change checks through a relay that returns at most 2 KB of stdout, and the build gates every path', async (t) => {
+    const c = frozenRepo(t);
+    const files = bigFiles();
+    const b = await buildV2(c, { fallback: true, files, args: { review_fallback: 'opus-high' }, table: { 'record opus review 1': twoKbRelay(), 'record opus security 1': twoKbRelay() } });
+    assert.equal(b.result.status, 'PASS', JSON.stringify(b.result).slice(0, 1500));
+    assert.deepEqual([...b.result.files].sort(), Object.keys(files).sort(), 'the build adopts all 757 paths git showed');
+    const rec = b.result.review_files.find(e => e.step === 'implementation' && e.round === 1);
+    assert.equal(JSON.parse(fs.readFileSync(rec.fallback_review_path, 'utf8')).reply.changed.length, BIG, 'the record holds the whole list');
+  });
+
+  test('fallback record (Q238): a reviewer answer whose changed list differs from its record in any path BLOCKS the stage', async (t) => {
+    const cases = {
+      'a path dropped': l => l.slice(1),
+      'a path added': l => [...l, { status: 'A', path: 'src/not-in-the-change.js' }],
+      'a path renamed': l => l.map((x, i) => (i === 2 ? { ...x, path: x.path + '.bak' } : x)),
+      'a status changed': l => l.map((x, i) => (i === 0 ? { ...x, status: 'D' } : x)),
+      'no list': () => undefined,
+      'a status that is an array': l => l.map((x, i) => (i === 0 ? { ...x, status: [x.status] } : x)),
+    };
+    for (const [name, edit] of Object.entries(cases)) {
+      const c = frozenRepo(t);
+      const base = opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed }));
+      const b = await buildV2(c, { fallback: true, files: bigFiles(), args: { review_fallback: 'opus-high' }, table: {
+        'record opus review 1': twoKbRelay(),
+        'opus review 1 (codex unavailable)': (prompt, o, calls) => { const a = base(prompt, o, calls); const l = edit(a.changed); const { changed, ...rest } = a; return l === undefined ? rest : { ...rest, changed: l }; },
+      }, ...(name === 'no list' || name === 'a status that is an array' ? { runOpts: { nonConforming: ['opus review 1 (codex unavailable)'] } } : {}) });
+      assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
+      assert.match(JSON.stringify(b.result), /changed/, name);
+      assert.ok(!labels(b.calls).includes('suite 1'), `${name}: nothing ran after the unmatched list`);
     }
   });
 
