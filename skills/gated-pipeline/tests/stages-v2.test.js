@@ -2682,7 +2682,7 @@ const implementationRows = src => {
   describe('#37 relay waits executed against contract-2 build and verify (real runner, fake codex)', { concurrency: true }, () => {
     const R = new Function('fs', 'os', 'path', 'crypto', 'assert', 'spawn', 'spawnSync', 'after', 'run', 'gpBlocks', 'pollLimit', 'STOP', '__dirname', 'gitEnv',
       sliceOf('relay-wait.test.js', "const SKILLS = path.resolve(__dirname, '..', '..');", '// ---- the deadline premise') +
-      '\nreturn { relay, reviewReply, rawReply, assertWaited, envWith, envWithout, resultOf, rawOf, setupHead, setupChanged, quotedTask, worktrees };')(
+      '\nreturn { relay, reviewReply, rawReply, assertWaited, envWith, envWithout, resultOf, rawOf, setupHead, setupChanged, setupDigest, quotedTask, worktrees };')(
       fs, os, path, crypto, assert, spawn, spawnSync, after, run, gpBlocks, pollLimit, STOP, __dirname, gitEnv);
     const rawSha = (t, file) => ((t.cleanup.stdout.split('\n').find(l => l.endsWith(' ' + file) || l.endsWith('*' + file)) || '').split(/\s+/)[0]) || null;
 
@@ -2697,7 +2697,7 @@ const implementationRows = src => {
         'design preflight': stub(), implement: implement(c), 'test-first red': stub(), 'suite 1': suiteStep(),
         'codex review 1': async (prompt) => {
           const tr = traces.review = await R.relay(prompt, env, reviewOut, R.resultOf(reviewOut, 'implementation'));
-          return { ...R.reviewReply(tr, reviewOut, 'implementation'), head_sha: R.setupHead(tr), changed: R.setupChanged(tr) };
+          return { ...R.reviewReply(tr, reviewOut, 'implementation'), head_sha: R.setupHead(tr), changed: R.setupChanged(tr), changed_digest: R.setupDigest(tr) };
         },
         'codex security 1': async (prompt) => {
           traces.secPrompt = prompt;
