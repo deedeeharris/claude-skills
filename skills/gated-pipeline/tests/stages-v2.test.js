@@ -1100,6 +1100,7 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       'a path renamed': l => l.map((x, i) => (i === 2 ? { ...x, path: x.path + '.bak' } : x)),
       'a status changed': l => l.map((x, i) => (i === 0 ? { ...x, status: 'D' } : x)),
       'no list': () => undefined,
+      'a status that is an array': l => l.map((x, i) => (i === 0 ? { ...x, status: [x.status] } : x)),
     };
     for (const [name, edit] of Object.entries(cases)) {
       const c = frozenRepo(t);
@@ -1107,7 +1108,7 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       const b = await buildV2(c, { fallback: true, files: bigFiles(), args: { review_fallback: 'opus-high' }, table: {
         'record opus review 1': twoKbRelay(),
         'opus review 1 (codex unavailable)': (prompt, o, calls) => { const a = base(prompt, o, calls); const l = edit(a.changed); const { changed, ...rest } = a; return l === undefined ? rest : { ...rest, changed: l }; },
-      }, ...(name === 'no list' ? { runOpts: { nonConforming: ['opus review 1 (codex unavailable)'] } } : {}) });
+      }, ...(name === 'no list' || name === 'a status that is an array' ? { runOpts: { nonConforming: ['opus review 1 (codex unavailable)'] } } : {}) });
       assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
       assert.match(JSON.stringify(b.result), /changed/, name);
       assert.ok(!labels(b.calls).includes('suite 1'), `${name}: nothing ran after the unmatched list`);

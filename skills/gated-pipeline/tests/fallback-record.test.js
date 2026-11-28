@@ -384,3 +384,45 @@ test('the workflows\' changedDigest is byte-identical in design.js, build.js and
   assert.deepEqual(wf.changedDigest(list), changedDigest(list));
   assert.deepEqual(wf.changedDigest([]), changedDigest([]));
 });
+
+// Review of #75: the whole new relay code (fbAck through changedError, and fbAckError through fbReply) is pinned identical
+// across the three workflows, not only the hash; the pre-existing pathForm lines between them differ by design.
+const relaySegments = name => {
+  const text = fs.readFileSync(path.join(__dirname, '..', 'workflows', `${name}.js`), 'utf8');
+  const a = /\n(const fbAck = [\s\S]*?\n)(?:\/\/ (?:Windows|On Windows)|const fbAckError = )/.exec(text);
+  const b = /\n(const fbAckError = [\s\S]*?\n\/\/ --- end of the review relay block\n)/.exec(text);
+  assert.ok(a && b, `${name}.js holds fbAck ... fbCheck and fbAckError ... the end of the review relay block`);
+  assert.match(a[1], /const changedError = [\s\S]*const fbCheck = /, `${name}.js: the first segment runs through changedError and fbCheck`);
+  assert.match(b[1], /const fbReply = /, `${name}.js: the second segment holds fbReply`);
+  return [a[1], b[1]];
+};
+test('the review relay code fbAck..fbCheck and fbAckError..fbReply is byte-identical in design.js, build.js and verify.js', () => {
+  const [design, build, verify] = ['design', 'build', 'verify'].map(relaySegments);
+  assert.deepEqual(design, build, 'design.js copy');
+  assert.deepEqual(verify, build, 'verify.js copy');
+});
+
+// Review of #75: a status that is not a string (an array such as ['M'] passes a RegExp test by coercion) is refused,
+// never gated (a later c.status.startsWith would throw).
+test('changedError refuses a changed entry whose status or path is not a string, however it would coerce', () => {
+  const text = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'build.js'), 'utf8');
+  const m = /\n(function sha256Utf8\(str\) \{[\s\S]*?\nconst changedError = [\s\S]*?\n)\/\/ The reviewer writes only|\n(function sha256Utf8\(str\) \{[\s\S]*?\nconst changedError = [\s\S]*?\n)const fbRecordSchema/.exec(text);
+  assert.ok(m, 'build.js holds sha256Utf8 ... changedError');
+  const { changedDigest, changedError } = new Function(`${m[1] || m[2]}\nreturn { changedDigest, changedError }`)();
+  const good = [{ status: 'M', path: 'src/a.js' }];
+  const d = changedDigest(good);
+  assert.equal(changedError(d, good), '');
+  for (const bad of [['M'], { toString: () => 'M' }, 77, null, undefined]) {
+    const list = [{ status: bad, path: 'src/a.js' }];
+    assert.match(changedError(d, list), /unreadable entry/, `status ${JSON.stringify(bad)}`);
+  }
+  for (const bad of [['src/a.js'], 42, null]) assert.match(changedError(d, [{ status: 'M', path: bad }]), /unreadable entry/, `path ${JSON.stringify(bad)}`);
+});
+
+test('the record note asks for changed only when the answer\'s schema has a changed field', () => {
+  for (const name of ['design', 'build', 'verify']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', 'workflows', `${name}.js`), 'utf8');
+    assert.ok(text.includes("only when your answer\\'s schema has a `changed` field"), `${name}.js`);
+    assert.ok(!text.includes("only when your answer\\'s schema has changed,"), `${name}.js: the ambiguous wording is gone`);
+  }
+});
