@@ -952,8 +952,9 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       assert.doesNotMatch(p, /GP_REPLY|<<'GP_JSON'/, `${label}: no reply is spliced into a shell heredoc`);
       // Q238: the implementation reviewer also answers its reply's changed list (git's paths, no review text), gated only
       // when it matches the record's digest; every other reviewer answers only the record path and hash.
-      const keys = label.startsWith('opus review') ? ['changed', 'record_path', 'record_sha256'] : ['record_path', 'record_sha256'];
-      assert.deepEqual(b.calls.find(x => x.options.label === label).options.schema.required.slice().sort(), keys, `${label}: it returns only the record path and hash${keys.length > 2 ? ' and the changed list' : ''}`);
+      // Q241: and setup's changed_digest line, which the workflow matches the list to (git's digest).
+      const keys = label.startsWith('opus review') ? ['changed', 'changed_digest', 'record_path', 'record_sha256'] : ['record_path', 'record_sha256'];
+      assert.deepEqual(b.calls.find(x => x.options.label === label).options.schema.required.slice().sort(), keys, `${label}: it returns only the record path and hash${keys.length > 2 ? ', the changed list and its setup digest' : ''}`);
     }
     for (const x of b.calls.filter(x => !/^opus /.test(x.options.label))) {
       assert.ok(!x.prompt.includes(TOK), `${x.options.label}: no other prompt carries the reviewer's reply`);
