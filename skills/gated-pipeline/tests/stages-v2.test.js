@@ -15,7 +15,7 @@ const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { test, describe, after } = require('node:test');
 const { run, gpBlocks, pollLimit, STOP } = require('./helpers/run-workflow');
-const { scriptStep, gpExecBlocks, fallbackRecord } = require('./helpers/script-stub');
+const { scriptStep, gpExecBlocks, fallbackRecord, relayDigest } = require('./helpers/script-stub');
 const { makeRepo, baseFeature, cleanEnv, sha256, clone, IMPL_FILES, SCRIPTS, FALLBACK_REVIEWER } = require('./helpers/v2-repo');
 const { gitEnv } = require('./helpers/git-env.js');
 
@@ -88,8 +88,18 @@ const landArgs = (c, b, v, extra = {}) => ({
 // ---- scripted model steps -------------------------------------------------------------------------------------------
 // A codex implementation review: the runner's result.json (synthetic, written where the relay reads it) and the
 // relay's field projection of it (design section 9), plus the head and git's changed list the relay's setup printed.
+// The changed_digest the codex relay copies (Q240): the digest line of the prompt's real setup block, run here.
+const setupDigest = prompt => {
+  const setup = (/```gp-exec setup\n([\s\S]*?)\n```/.exec(prompt) || [])[1] || '';
+  const h = (/^H=\$\(.*\)$/m.exec(setup) || [])[0];
+  const line = (/^.*changed_digest:.*$/m.exec(setup) || [])[0];
+  if (!h || !line) return null;
+  const r = spawnSync('bash', ['-c', `set -e\n${h}\n${line}`], { encoding: 'utf8', env: cleanEnv() });
+  assert.equal(r.status, 0, r.stderr);
+  return (/^changed_digest: (\d+ [0-9a-f]{64})$/m.exec(r.stdout) || [])[1] || null;
+};
 function codexReview(c, out, n, findings = []) {
-  return () => {
+  return (prompt) => {
     const big = findings.filter(f => f.severity === 'BLOCKING' || f.severity === 'MAJOR');
     const verdict = big.length ? 'FAIL' : 'PASS';
     const dir = path.join(out, `implementation-20260101T00000${n}000Z-${n}`);
@@ -104,7 +114,7 @@ function codexReview(c, out, n, findings = []) {
       run_dir: dir, result_sha256: sha256(fs.readFileSync(file)), codex_available: true,
       findings: result.findings.map(f => ({ id: f.id, severity: f.severity, confidence: f.confidence, iso_property: f.iso_property, validation_status: f.validation.status,
         claim: f.claim, evidence: f.evidence, location: f.location })),
-      head_sha: head(c), changed: changedOf(c),
+      head_sha: head(c), changed: changedOf(c), changed_digest: setupDigest(prompt),
     };
   };
 }
@@ -172,7 +182,7 @@ async function buildV2(c, opts = {}) {
     'test-first red': opts.red || stub(),
     'suite 1': opts.suite || suiteStep(), 'suite 2': suiteStep(),
     ...(opts.fallback ? {
-      'codex review 1': { ...UNAVAILABLE, head_sha: '', changed: [] }, 'codex review 2': { ...UNAVAILABLE, head_sha: '', changed: [] },
+      'codex review 1': { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' }, 'codex review 2': { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' },
       'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed })), 'record opus review 1': stub(),
       'codex security 1': { verdict: 'ERROR', blocking: [], codex_available: false, raw_sha256: null },
       'opus security 1 (codex unavailable)': opus({ verdict: 'PASS', blocking: [] }), 'record opus security 1': stub(),
@@ -407,7 +417,7 @@ describe('build modes: contract 1 stamps v1 (spec_path) or charge-only (charge o
   const pinned = { head_before: sha, head_after: sha, status_before: [], status_after: [] };
   const v1 = { feature_id: 'f', repo: '/repo', work_branch: 'w', run_dir: '/state/build', review_runner: RUNNER, suite_cmd: 'npm test', security_schema: SEC_SCHEMA };
   const replies = () => [{ blocked: false, summary: 'done', files_changed: ['app.js'], commit: sha, base_commit: base },
-    { verdict: 'PASS', verdict_reasons: ['no triggering findings'], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null, validation_outcome: null, run_dir: '/state/build/review-1/implementation-x', result_sha256: digest, codex_available: true, head_sha: sha, changed: [{ status: 'M', path: 'app.js' }] },
+    { verdict: 'PASS', verdict_reasons: ['no triggering findings'], findings: [], model_verdict: 'PASS', outcome: 'ok', unable_to_review: null, validation_outcome: null, run_dir: '/state/build/review-1/implementation-x', result_sha256: digest, codex_available: true, head_sha: sha, changed: [{ status: 'M', path: 'app.js' }], changed_digest: relayDigest([{ status: 'M', path: 'app.js' }]) },
     { verdict: 'PASS', blocking: [], codex_available: true },
     { passed: true, counts: '1 passed', failures: [], completed: true, other_failures: [], log_path: '/state/build/suite-1.txt', log_sha256: digest, ...pinned }];
   for (const [mode, extra] of [['v1', { spec_path: '/state/spec.md' }], ['v1', { contract: 1, spec_path: '/state/spec.md', charge: 'also this' }], ['charge-only', { charge: 'Fix the CI failure' }], ['charge-only', { contract: 1, charge: 'x' }]]) {
@@ -981,7 +991,7 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       'record opus review 1': stub(), 'record opus review 2': stub(), 'record opus security 2': stub(),
       'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [{ severity: 'MINOR', confidence: 0.9, iso_property: null, ...prose(1) },
         { severity: 'MAJOR', confidence: 0.95, iso_property: null, ...prose(2) }], note: `${MARK}-note`, head_sha: headSha, changed })),
-      'codex review 2': { ...UNAVAILABLE, head_sha: '', changed: [] },
+      'codex review 2': { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' },
       'opus review 2 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [], note: `${MARK}-note-2`, head_sha: headSha, changed })),
       'codex security 2': { verdict: 'ERROR', blocking: [], codex_available: false, raw_sha256: null },
       'opus security 2 (codex unavailable)': opus({ verdict: 'PASS', blocking: [], note: `${MARK}-sec-note` }),
@@ -1119,18 +1129,9 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
   // pass silently (files/deleted under-reported, E_SCOPE saw only the relayed paths). Setup now prints
   // changed_digest: <count> <sha256> over the sorted "<status>\t<path>" lines, the relay copies it, and the workflow gates
   // the relayed list against it. The digest here comes from running the real setup line of the prompt.
-  const setupDigest = prompt => {
-    const setup = (/```gp-exec setup\n([\s\S]*?)\n```/.exec(prompt) || [])[1] || '';
-    const h = (/^H=\$\(.*\)$/m.exec(setup) || [])[0];
-    const line = (/^.*changed_digest:.*$/m.exec(setup) || [])[0];
-    if (!h || !line) return null;
-    const r = spawnSync('bash', ['-c', `set -e\n${h}\n${line}`], { encoding: 'utf8', env: cleanEnv() });
-    assert.equal(r.status, 0, r.stderr);
-    return (/^changed_digest: (\d+ [0-9a-f]{64})$/m.exec(r.stdout) || [])[1] || null;
-  };
   const codexBig = (c, runDir, edit = l => l) => (prompt, o, calls) => {
     const reply = codexReview(c, path.join(runDir, 'review-1'), 1)(prompt, o, calls);
-    return { ...reply, changed: edit(reply.changed), changed_digest: setupDigest(prompt) };
+    return { ...reply, changed: edit(reply.changed) };
   };
   test('codex relay (Q240): a 757-path codex change relayed with its setup digest PASSes and the build gates every path', async (t) => {
     const c = frozenRepo(t);
@@ -2616,7 +2617,7 @@ const implementationRows = src => {
         const table = {
           'design preflight': stub(), implement: noChange(cc), 'test-first red': stub(), 'suite 1': suiteStep(), 'fix 1': STOP,
           'codex security 1': codexSecurity(path.join(runDir, 'security-1')),
-          'codex review 1': side === 'codex' ? () => ({ ...codexAt(ran, path.join(runDir, 'review-1')), changed: changedOf(cc) }) : { ...UNAVAILABLE, head_sha: '', changed: [] },
+          'codex review 1': side === 'codex' ? (prompt) => ({ ...codexAt(ran, path.join(runDir, 'review-1')), changed: changedOf(cc), changed_digest: setupDigest(prompt) }) : { ...UNAVAILABLE, head_sha: '', changed: [], changed_digest: '' },
           'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ ...P.fallbackReply(row), head_sha: headSha, changed })), 'record opus review 1': stub(),
         };
         const { result, calls } = await run('build', buildArgs(cc, runDir, { review_fallback: 'opus-high' }), many(responder(table)));
@@ -2759,7 +2760,7 @@ const implementationRows = src => {
       const probeFailed = tr => { assert.equal(tr.setup.status, 3); assert.match(tr.setup.stdout, /GP_CODEX_UNAVAILABLE/); };
       const { result: br } = await run('build', buildArgs(c, buildDir, { review_fallback: 'opus-high' }), many(responder({
         'design preflight': stub(), implement: implement(c), 'test-first red': stub(), 'suite 1': suiteStep(), 'record opus review 1': stub(), 'record opus security 1': stub(),
-        'codex review 1': async (prompt) => { traces.review = await noCodex(prompt); return { ...R.reviewReply(traces.review), head_sha: '', changed: [] }; },
+        'codex review 1': async (prompt) => { traces.review = await noCodex(prompt); return { ...R.reviewReply(traces.review), head_sha: '', changed: [], changed_digest: '' }; },
         'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed })),
         'codex security 1': async (prompt) => { traces.security = await noCodex(prompt); return { ...R.rawReply(traces.security), raw_sha256: null }; },
         'opus security 1 (codex unavailable)': opus({ verdict: 'PASS', blocking: [] }),

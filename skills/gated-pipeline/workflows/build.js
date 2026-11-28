@@ -454,7 +454,7 @@ const fbReply = (w, file, ack) => {
 }
 // --- end of the review relay block
 // The review relay copies result.json field by field, plus the head it pinned and git's list of changed paths.
-const RELAY = RELAY_REVIEW({ head_sha: HEAD_SHA, changed: CHANGED })
+const RELAY = RELAY_REVIEW({ head_sha: HEAD_SHA, changed: CHANGED, changed_digest: { type: 'string' } })
 // Only "codex not available" may fall back, and only when the repo opted in; a capped codex still stops (ERROR -> BLOCKED).
 // Every review step is recorded, so an earlier Opus fallback round stays visible after a later codex PASS.
 const reviewers = []
@@ -840,8 +840,26 @@ function scopePrep(dir) {
     `git -C ${q(A.repo)} diff --binary --no-renames ${base} "$H" > ${q(dir + '/change.patch')}`,
     `git -C ${q(A.repo)} worktree add --detach ${q(dir + '/wt')} ${base}`,
     `git -C ${q(dir + '/wt')} apply --index ${q(dir + '/change.patch')}`,
+    `git -C ${q(A.repo)} diff --name-status --no-renames ${base} "$H" | ${CHANGED_DIGEST_CMD}`,
     'echo "changed:"', `git -C ${q(A.repo)} diff --name-status --no-renames ${base} "$H"`,
   ].join('\n')
+}
+// Q240: the digest of git's changed list, printed by setup before the list (the list stays the last thing setup prints):
+// changed_digest: <count> <sha256 of the "<status>\t<path>" lines, sorted in JavaScript string order, joined with "\n",
+// UTF-8>, the same digest write-json.js changedDigest and changedDigest above compute. The codex relay copies it with the
+// list, and codexChanged gates the relayed list against it, so a shortened, padded or altered list BLOCKS instead of
+// under-reporting files/deleted to E_SCOPE. node, never sort(1): the order must be JavaScript's, whatever the locale.
+const CHANGED_DIGEST_CMD = `node -e 'const l=require("fs").readFileSync(0,"utf8").split("\\n").filter(x=>x!=="");` +
+  `process.stdout.write("changed_digest: "+l.length+" "+require("crypto").createHash("sha256").update(l.sort().join("\\n"),"utf8").digest("hex")+"\\n")'`
+const codexDigestNote = 'Also report changed_digest: exactly the two values after "changed_digest: " on the line setup printed (a count and a 64-hex sha256, ' +
+  'separated by one space). Report changed in full, every line after changed:, never shortened or summarised: the workflow checks the list against that digest.\n'
+// The codex reply's changed list, accepted only when it matches the changed_digest line setup printed (Q240).
+const codexChanged = reply => {
+  if (!reply || reply.blocked) return reply
+  const m = /^(\d+) ([0-9a-f]{64})$/.exec(typeof reply.changed_digest === 'string' ? reply.changed_digest.trim() : '')
+  if (!m) return gateBlocked(reply, `relay inconsistency: no changed_digest (a count and a sha256) for the changed list; got ${JSON.stringify(reply.changed_digest)}`)
+  const bad = changedError({ count: Number(m[1]), sha256: m[2] }, reply.changed)
+  return bad ? gateBlocked(reply, `relay inconsistency: the relayed changed list is not git's (changed_digest ${m[1]} ${m[2]}): ${bad.replace("the reviewer's", 'the relayed')}`) : reply
 }
 const scopeNote = dir => 'Report head_sha (the head_sha: line setup printed; it pins the head, and every later step uses it, never HEAD) and changed ' +
   `(every line setup printed after changed:, a status letter and a repo-relative path). The checkout ${dir}/wt holds the whole change ${base}..head_sha as uncommitted edits.\n`
@@ -853,12 +871,12 @@ async function review(round) {
     `${A.codex_model ? ` --model ${q(A.codex_model)}` : ''} --effort ${A.codex_effort || 'high'} --timeout-seconds ${TIMEOUT_S}`
   const schema = PARITY_SCHEMA({ head_sha: HEAD_SHA, changed: CHANGED })
   let rec = null
-  const res = await reviewed(`review ${round}`, r => gateCodex('implementation', r), () => agent(
+  const res = await reviewed(`review ${round}`, r => codexChanged(gateCodex('implementation', r)), () => agent(
     `Run an independent codex implementation review of the CHANGE and report its verdict. Do not review the code yourself.\n` +
     relaySteps({ setup: ['set -e', gpProbe(true), gpFresh(out), scopePrep(out)].join('\n'), start: gpStart(cmd, out),
       poll: gpPoll(`${q(out)}/implementation-*/result.json`), cleanup: [gpStop(out), gpUnwt(out + '/wt'), gpList(out, 'implementation')].join('\n'),
       minutes: Math.ceil(TIMEOUT_S * 6 / 60) + 5 }) +
-    `${scopeNote(out)}${relayRead(out, 'implementation')}\n- ${RULES}`,
+    `${scopeNote(out)}${codexDigestNote}${relayRead(out, 'implementation')}\n- ${RULES}`,
     { label: `codex review ${round}`, phase: 'Review', schema: RELAY, effort: 'low' }),
   () => agent(
     `${opusRole(`are the independent implementation reviewer of the CHANGE`)} ` +

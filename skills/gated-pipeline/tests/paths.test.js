@@ -264,7 +264,7 @@ test(`5.2 workflows (${MOCKED}): design, build and verify contract 2 run to PASS
   const b = await run('build', bArgs, many(responder({
     'design preflight': stub(), implement, 'test-first red': stub(),
     'suite 1': scriptStep(r => ({ stdout: r.stdout, exit_code: r.exit_code, failures: [], other_failures: [] })),
-    'codex review 1': { ...NOCODEX, head_sha: '', changed: [] },
+    'codex review 1': { ...NOCODEX, head_sha: '', changed: [], changed_digest: '' },
     'opus review 1 (codex unavailable)': opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed })), 'record opus review 1': stub(),
     'codex security 1': { verdict: 'ERROR', blocking: [], codex_available: false, raw_sha256: null },
     'opus security 1 (codex unavailable)': opus({ verdict: 'PASS', blocking: [] }), 'record opus security 1': stub(),
