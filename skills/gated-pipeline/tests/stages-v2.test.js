@@ -158,8 +158,11 @@ function opus(reply, extra = {}) {
     assert.equal(cleanup.status, 0, 'fallback cleanup: ' + cleanup.stderr);
     const headSha = (setup.stdout.match(/^head_sha: ([0-9a-f]{40})$/m) || [])[1];
     const changed = setup.stdout.includes('\nchanged:\n') ? setup.stdout.split('\nchanged:\n')[1].trim().split('\n').map(l => ({ status: l.split('\t')[0], path: l.split('\t')[1] })) : undefined;
-    const value = typeof reply === 'function' ? reply({ headSha, changed }) : reply;
-    return hasRecord(prompt) ? { ...fallbackRecord(prompt, value), ...extra } : value;
+    const changedDigest = (setup.stdout.match(/^changed_digest: (\d+ [0-9a-f]{64})$/m) || [])[1];
+    const value = typeof reply === 'function' ? reply({ headSha, changed, changedDigest }) : reply;
+    // Q241: an implementation reviewer also answers setup's changed_digest line, copied as printed.
+    const ack = hasRecord(prompt) ? fallbackRecord(prompt, value) : null;
+    return ack ? { ...ack, ...(ack.changed ? { changed_digest: changedDigest } : {}), ...extra } : value;
   };
 }
 function implement(c, files = IMPL_FILES) {
@@ -1161,6 +1164,67 @@ describe('contract 2 stages', { concurrency: 3 }, () => {
       assert.ok(!labels(b.calls).includes('suite 1'), `${name}: nothing ran after the unmatched list`);
       assert.ok(!labels(b.calls).includes('fix 1'), `${name}: nothing went to a fixer`);
     }
+  });
+
+  // Q241 (review of #76): more ways a relayed list or digest can be wrong, on the codex relay (codex_available true) and on
+  // the Opus fallback, whose list was checked only against its own record digest, never against git's. A reply whose
+  // shape breaks the schema is declared nonConforming. A relay that copies the whole setup line still parses.
+  const HEX63 = 'a'.repeat(63);
+  const broken = {
+    'a path that appears twice': { list: l => [...l.slice(0, 4), l[3], ...l.slice(4)] },
+    'a status given as an array': { list: l => l.map((x, i) => (i === 0 ? { ...x, status: [x.status] } : x)), nonConforming: true },
+    'changed_digest missing': { digest: () => undefined, nonConforming: true },
+    'changed_digest empty': { digest: () => '' },
+    'changed_digest with a 63-hex sha256': { digest: () => `3 ${HEX63}` },
+    'changed_digest in uppercase hex': { digest: d => d.toUpperCase() },
+  };
+  const withDigest = (r, digest) => { const { changed_digest, ...rest } = r; const d = digest(changed_digest); return d === undefined ? rest : { ...rest, changed_digest: d }; };
+  test('codex relay (Q241): a duplicated path, an array status, or a missing or malformed changed_digest BLOCKS; a copied whole setup line parses', async (t) => {
+    for (const [name, x] of Object.entries(broken)) {
+      const c = frozenRepo(t);
+      const runDir = freshRun(c, 'build');
+      const relay = (prompt, o, calls) => {
+        const r = codexBig(c, runDir, x.list || (l => l))(prompt, o, calls);
+        assert.equal(r.codex_available, true);
+        return x.digest ? withDigest(r, x.digest) : r;
+      };
+      const b = await buildV2(c, { runDir, files: bigFiles(), table: { 'codex review 1': relay }, ...(x.nonConforming ? { runOpts: { nonConforming: ['codex review 1'] } } : {}) });
+      assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
+      assert.match(JSON.stringify(b.result), /changed/, name);
+      assert.ok(!labels(b.calls).includes('suite 1') && !labels(b.calls).includes('fix 1'), `${name}: no fixer and no suite ran`);
+    }
+    const c = frozenRepo(t);
+    const runDir = freshRun(c, 'build');
+    const b = await buildV2(c, { runDir, files: bigFiles(), table: { 'codex review 1': (prompt, o, calls) => withDigest(codexBig(c, runDir)(prompt, o, calls), d => `changed_digest: ${d}`) } });
+    assert.equal(b.result.status, 'PASS', `a whole copied setup line: ${JSON.stringify(b.result).slice(0, 1500)}`);
+  });
+
+  test('opus fallback (Q241): its changed list is gated against git\'s setup digest, not only its own record: a list shortened in both reply and answer BLOCKS', async (t) => {
+    const cases = {
+      'shortened the same way in the reply and the answer': { list: l => l.slice(0, -10) },
+      'a path added in both': { list: l => [...l, { status: 'A', path: 'src/not-in-the-change.js' }] },
+      'a status changed in both': { list: l => l.map((x, i) => (i === 0 ? { ...x, status: 'D' } : x)) },
+      ...broken,
+    };
+    for (const [name, x] of Object.entries(cases)) {
+      const c = frozenRepo(t);
+      const base = opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed: (x.list || (l => l))(changed) }));
+      const reviewer = (prompt, o, calls) => { const a = base(prompt, o, calls); return x.digest ? withDigest(a, x.digest) : a; };
+      const b = await buildV2(c, { fallback: true, files: bigFiles(), args: { review_fallback: 'opus-high' },
+        table: { 'opus review 1 (codex unavailable)': reviewer, 'record opus review 1': twoKbRelay() },
+        ...(x.nonConforming ? { runOpts: { nonConforming: ['opus review 1 (codex unavailable)'] } } : {}) });
+      assert.equal(b.result.status, 'BLOCKED', `${name}: ${JSON.stringify(b.result).slice(0, 1500)}`);
+      assert.match(JSON.stringify(b.result), /changed/, name);
+      assert.ok(!labels(b.calls).includes('suite 1') && !labels(b.calls).includes('fix 1'), `${name}: no fixer and no suite ran`);
+    }
+    const c = frozenRepo(t);
+    const base = opus(({ headSha, changed }) => ({ findings: [], head_sha: headSha, changed }));
+    const b = await buildV2(c, { fallback: true, files: bigFiles(), args: { review_fallback: 'opus-high' },
+      table: { 'opus review 1 (codex unavailable)': (prompt, o, calls) => withDigest(base(prompt, o, calls), d => `changed_digest: ${d}`), 'record opus review 1': twoKbRelay() } });
+    assert.equal(b.result.status, 'PASS', `a whole copied setup line: ${JSON.stringify(b.result).slice(0, 1500)}`);
+    const p = b.calls.find(x => x.options.label === 'opus review 1 (codex unavailable)');
+    assert.ok(p.options.schema.required.includes('changed_digest'), 'changed_digest is a required answer field');
+    assert.match(p.prompt, /changed_digest/, 'the reviewer is told to answer changed_digest');
   });
 
   // reviews.reviewer: opus-high (the either/or reviewer choice): every review runs with Opus directly, no codex relay at all,
