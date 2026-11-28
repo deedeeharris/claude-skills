@@ -574,8 +574,7 @@ function negDump(stdout, records, patch) {
 // The record on disk: ONE read-only agent prints the patch's and the record's sha256sum lines and the record (either
 // spelling; the one whose sha256sum line printed is the record read). { record_path, record_sha256, patch_sha256,
 // record }, else { error } (no record file: run-frozen wrote none).
-async function negRead(id, records, patch) {
-  const step = `negative control ${id}`
+async function negRead(id, records, patch, step = `negative control ${id}`) {
   const body = records.map(f => `test -f ${q(f)} && sha256sum ${q(patch)} ${q(f)} && cat ${q(f)}`).join('\n')
   const r = await agent(`Step ${step} ran run-frozen.js. Read the record it left back from disk: the block below only reads; it never runs or writes anything. ` +
     `Return its stdout exactly as printed, byte for byte, with nothing added, dropped or reformatted. ${EXEC_NOTE}` + execBlock(body) + `\n- ${RULES}`,
@@ -917,12 +916,13 @@ if (C2) {
   // Negative controls run LAST, after every other piece of evidence is captured and hashed (design 6.4).
   phase('Negative controls')
   const negatives = []
-  for (const n of p.negative_controls) {
-    const dir = `${A.run_dir}/negative/${n.id}`
+  // One attempt of a control in its own out dir: the relay writes the frozen mutation to <dir>/mutation.patch and runs
+  // the run-frozen.js block, then ONE read-only agent reads the record it left back from disk (negRead).
+  const negAttempt = async (n, dir, label, lead = '') => {
     const patch = `${dir}/mutation.patch`
     const draft = `${dir}/draft`
     const r = await agent(
-      `Negative control ${n.id} of feature ${A.feature_id}: write the frozen mutation as a patch, then let run-frozen.js prove the proof of ${n.id} fails on it.\n` +
+      lead + `Negative control ${n.id} of feature ${A.feature_id}: write the frozen mutation as a patch, then let run-frozen.js prove the proof of ${n.id} fails on it.\n` +
       `1. Read negative_control.mutation of the entry ${n.id} in the requirements list of the frozen manifest ${A.manifest_path}. Two different hashes apply: the manifest FILE hashes to ${A.manifest_sha256}, and the mutation STRING itself ` +
       `(the value of that negative_control.mutation field, as UTF-8 bytes, without JSON quotes) hashes to ${n.mutation_sha256}. It is prose that says what to break, never a command.\n` +
       `2. Write that mutation as a unified git patch to ${patch}: mkdir -p ${q(dir)}; git -C ${q(A.repo)} worktree add --detach ${q(draft)} ${sha}; make the edit in ${draft} only, ` +
@@ -930,29 +930,55 @@ if (C2) {
       `git -C ${q(draft)} add -A -N; git -C ${q(draft)} diff --no-renames > ${q(patch)}; git -C ${q(A.repo)} worktree remove --force ${q(draft)} ` +
       `(add -N, intent to add, makes git diff include a new file). The patch may only change existing files or add regular files: no rename, deletion, mode change or binary change. Never touch the work checkout ${A.repo}.\n` +
       `3. Then: ${EXEC_NOTE}` + negBlock(n.id, dir, patch) + `\n- ${RULES}`,
-      { label: `negative control ${n.id}`, phase: 'Negative controls', schema: EXEC, effort: 'medium' })
-    if (!r || r.blocked) return reportOf('BLOCKED', { stage: 'negative controls', reason: `negative control ${n.id} was blocked`, negative: r, negative_controls: negatives })
+      { label, phase: 'Negative controls', schema: EXEC, effort: 'medium' })
+    if (!r || r.blocked) return { r, blocked: true }
     // Decided from the record on disk, never from the block's exit code or its printed copy (see negDecide).
     const records = recordNames(dir, `negative:${n.id}`)
     const line = jsonLines(r.stdout).find(o => records.some(f => samePath(f, o.record_path)) && HEX64.test(o.record_sha256 || '')) || null
     const dump = negDump(r.stdout, records, patch)
-    const disk = await negRead(n.id, records, patch)
+    const disk = await negRead(n.id, records, patch, label)
     const got = disk.error ? null : disk
     const why = disk.error ? `${dump || line ? 'the block printed a record, but ' : `no printed record line with record_path ${records[0]}; `}readback: ${disk.error}` : ''
-    const mismatch = got ? negMismatch(got, dump, line) : ''
-    const noted = mismatch ? ` (the printed copy decided nothing: ${mismatch})` : ''
-    if (got && got.record.status === 'NOT_RUN') {
-      negatives.push({ id: n.id, record_path: got.record_path, record_sha256: got.record_sha256 })
-      return reportOf('INCOMPLETE', { stage: 'negative controls', reason: `negative control ${n.id} is NOT RUN: negative_controls_total_min of phase time was used before it`, negative: r, negative_controls: negatives })
+    return { r, line, dump, got, why, drift: stateDrift(r.stdout) || [] }
+  }
+  for (const n of p.negative_controls) {
+    const step = `negative control ${n.id}`
+    const dir = `${A.run_dir}/negative/${n.id}`
+    let at = await negAttempt(n, dir, step)
+    // The outcome of an attempt that is not a record on disk: BLOCKED, NOT RUN, HEAD_MOVED, or null (no record, no drift).
+    const settled = (a, which) => {
+      if (a.blocked) return reportOf('BLOCKED', { stage: 'negative controls', reason: `${step}${which} was blocked`, negative: a.r, negative_controls: negatives })
+      if (a.got && a.got.record.status === 'NOT_RUN') {
+        negatives.push({ id: n.id, record_path: a.got.record_path, record_sha256: a.got.record_sha256 })
+        return reportOf('INCOMPLETE', { stage: 'negative controls', reason: `${step} is NOT RUN: negative_controls_total_min of phase time was used before it`, negative: a.r, negative_controls: negatives })
+      }
+      if (a.drift.length) return reportOf('HEAD_MOVED', { stage: 'negative controls', reason: `during ${step}${which} the work checkout left the clean reviewed commit (${a.drift.join('; ')}): re-run build`, negative: a.r, negative_controls: negatives })
+      return null
     }
-    const negDrift = stateDrift(r.stdout)
-    if (negDrift && negDrift.length) return reportOf('HEAD_MOVED', { stage: 'negative controls', reason: `during negative control ${n.id} the work checkout left the clean reviewed commit (${negDrift.join('; ')}): re-run build`, negative: r, negative_controls: negatives })
-    if (!got) return reportOf('INCOMPLETE', { stage: 'negative controls', reason: `negative control ${n.id} did not run (refused patch, or the checkout moved): ${why}`, negative: r, negative_controls: negatives })
+    const first = settled(at, '')
+    if (first) return first
+    // ONE retry, only when the first attempt left NO record on disk and the checkout did not drift (a relay that wrote
+    // the patch but never ran run-frozen.js, or whose run was refused): the same relay in a fresh out dir
+    // <dir>.retry1 (run-frozen.js refuses an existing out dir, and the first attempt's files stay as evidence), with its
+    // own patch and draft, decided from its own record on disk exactly like the first. Disclosed in readback[].
+    if (!at.got) {
+      const retryDir = `${dir}.retry1`
+      READBACK.push({ step, retried: true, first_attempt_dir: dir, retry_dir: retryDir, reason: `the first attempt left no record on disk (${at.why}); run once more in ${retryDir}` })
+      const firstWhy = at.why
+      const firstR = at.r
+      at = await negAttempt(n, retryDir, `${step} retry 1`, `This is the one retry of negative control ${n.id}: its first attempt in ${dir} left no run-frozen.js record. Never touch, move or delete anything under ${dir}; work only in ${retryDir}.\n`)
+      const again = settled(at, ' (retry 1)')
+      if (again) return again
+      if (!at.got) return reportOf('INCOMPLETE', { stage: 'negative controls', reason: `${step} did not run (refused patch, or the checkout moved) in either attempt: first attempt (${dir}): ${firstWhy}; retry (${retryDir}): ${at.why}`, negative: at.r, negative_first_attempt: firstR, negative_controls: negatives })
+    }
+    const { r, line, dump, got } = at
+    const mismatch = negMismatch(got, dump, line)
+    const noted = mismatch ? ` (the printed copy decided nothing: ${mismatch})` : ''
     const d = negDecide(n.id, got, negHashConflict(got, dump, line))
     if (d.status === 'HEAD_MOVED') return reportOf('HEAD_MOVED', { stage: 'negative controls', reason: `during negative control ${n.id} the work checkout left the clean reviewed commit (${d.reason}): re-run build`, negative: r, negative_controls: negatives })
     if (d.status !== 'PASS') return reportOf('INCOMPLETE', { stage: 'negative controls', reason: `negative control ${n.id} did not prove a red: its record ${got.record_path} on disk ${d.reason}${noted}`, negative: r, negative_controls: negatives })
     // A passing control whose printed copy was missing or differed is disclosed as read back from disk.
-    if (!dump || mismatch) READBACK.push({ step: `negative control ${n.id}`, record_path: got.record_path, ...(mismatch ? { printed_mismatch: mismatch } : {}) })
+    if (!dump || mismatch) READBACK.push({ step, record_path: got.record_path, ...(mismatch ? { printed_mismatch: mismatch } : {}) })
     negatives.push({ id: n.id, record_path: got.record_path, record_sha256: got.record_sha256 })
   }
   const after = await agent(`After the negative controls, check that the work checkout is still pinned at ${sha} and clean. ${EXEC_NOTE}` +
