@@ -165,12 +165,15 @@ function gateOf(kind, reply, findings, modelVerdict) {
     other_findings: findings.filter(x => !confirmed.includes(x) && x.validation_status !== 'refuted') }
 }
 const gateBlocked = (reply, reason) => ({ ...reply, blocked: true, reason })
+// A relayed list of findings is a list of objects. A relay that cannot carry a long list hands back a placeholder
+// string, a list cut short with a marker entry, or no field: that is a relay inconsistency, never a list to read.
+const gateList = v => Array.isArray(v) && v.every(x => x !== null && typeof x === 'object' && !Array.isArray(x))
 // Codex: the relay copied result.json field by field; its verdict must be the one computeVerdict gives for its findings.
 function gateCodex(kind, reply) {
   if (!reply || reply.blocked) return reply
-  if (!Array.isArray(reply.findings) || !('model_verdict' in reply)) return gateBlocked(reply, 'relay inconsistency: the reply lacks findings or model_verdict')
+  if (!gateList(reply.findings) || !('model_verdict' in reply)) return gateBlocked(reply, 'relay inconsistency: the reply lacks findings or model_verdict')
   if (reply.outcome !== 'ok' || reply.unable_to_review != null) return gateBlocked(reply, `codex-review outcome ${reply.outcome}` +
-    `${reply.unable_to_review != null ? `, unable_to_review: ${reply.unable_to_review}` : ''}, verdict ${reply.verdict}: ${(reply.verdict_reasons || []).join('; ')}`)
+    `${reply.unable_to_review != null ? `, unable_to_review: ${reply.unable_to_review}` : ''}, verdict ${reply.verdict}: ${(Array.isArray(reply.verdict_reasons) ? reply.verdict_reasons : [gateStr(reply.verdict_reasons)]).join('; ')}`)
   const findings = reply.findings.map(x => ({ id: gateStr(x.id), severity: x.severity, confidence: x.confidence, iso_property: x.iso_property ?? null,
     validation_status: gateStr(x.validation_status), title: gateStr(x.claim), detail: gateStr(x.evidence), location: gateLoc(x.location) }))
   const g = gateOf(kind, reply, findings, reply.model_verdict)
@@ -183,7 +186,7 @@ function gateCodex(kind, reply) {
 // 0.5-0.8 finding is left, so the rule's pre-verdict there is always PASS and the fallback never disagrees with itself.
 function gateFallback(kind, reply) {
   if (!reply || reply.blocked) return reply
-  if (!Array.isArray(reply.findings)) return gateBlocked(reply, 'relay inconsistency: the fallback reply lacks findings')
+  if (!gateList(reply.findings)) return gateBlocked(reply, 'relay inconsistency: the fallback reply lacks findings')
   const text = typeof reply.record_path !== 'string'
   const findings = reply.findings.map((x, i) => ({ id: `F${i + 1}`, severity: x.severity, confidence: Number(x.confidence) || 0,
     iso_property: kind === 'implementation' ? null : x.iso_property ?? null, validation_status: gateBig(x) ? 'confirmed' : 'not_required',

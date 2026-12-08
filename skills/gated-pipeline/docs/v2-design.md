@@ -538,6 +538,28 @@ with F = the blob. `--out` writes this output, including `design_paths: [source.
   `scope.test_paths` that an earlier round's change carried and that is gone from a later
   round's change is BLOCKED at stage `review` with code `E_TEST_FIRST` ("deleting a test is
   never a fix").
+- The changed list `base_commit..head_sha` is git's, and the workflow never reads a relayed value
+  that is not a list of `{ status, path }`. A relay that cannot carry a long list (a build of
+  263 paths) hands back a placeholder string, a list cut short with a marker entry, or no field.
+  Build then reads git's list again through a deterministic gp-exec step
+  (`git diff --name-status --no-renames -z`), in pages of 100 numbered entries. The script also
+  prints the total and an FNV-1a checksum of the page and of the whole list. The workflow uses
+  the same function to check them. A failed step is BLOCKED at stage `review` with code
+  `E_CHANGED_LIST`, and so is a page whose count, numbering or checksum does not match. This
+  guards against a relay mistake, not an adversary. A list containing write-json's unreadable
+  sentinel (`X`, `../GP_UNREADABLE_PATH`) is read back too, and so is an empty list: git, not a
+  relay, decides that a change is empty. Known gap: a relay that cuts the list short with no
+  marker, keeping every entry well-formed, is not detected at build; completion re-derives the
+  change from git and refuses an out-of-scope path (`E_SCOPE`). In an implementer or fixer
+  `files_changed`/`files_deleted`, a value that is not a list is skipped, and so is any entry
+  that is not a string. Those lists are advisory. A read-back list is disclosed as
+  `review.changed_source: "git readback"`. Completion re-derives the change from git anyway (6.5).
+  The other relayed lists are guarded the same way. A list of findings that is not a list of
+  objects is a relay inconsistency in every stage. If a security or compliance `blocking`, or a
+  suite's `failures` or `other_failures`, is not a list, the stage is BLOCKED (for compliance,
+  with any drift the relayed state shows named in the reason). A `status_before`
+  or `status_after` that is not a list of lines is never clean. In land, a `files_after_review`
+  that is not a list of strings is "not reported" (HEAD_MOVED).
 - Test-first is a certified property of a `contract: 2` build (the plan's "red log at a commit
   before the implementation", made provable). The implementer commits on `work_branch`, after
   `design_commit`, first the RED commit: one or more commits whose tree at the last of them
