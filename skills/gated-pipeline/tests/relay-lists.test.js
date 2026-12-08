@@ -130,6 +130,25 @@ test('build control: an empty changed list that git confirms -> BLOCKED, git sho
   assert.equal(calls.filter(isReadback).length, 1);
 });
 
+test('build: a short but well-formed relayed list that misses a path the implementer reported -> git readback, PASS with all 263 paths', async (t) => {
+  const c = bigChangeRepo(t);
+  const { result, calls } = await run('build', buildArgs(c.root), [{ ...work(c), files_changed: ['app.js', 'walk/shot-232.png'] }, { ...codeReview(c), changed: c.changed.slice(0, 100) },
+    ...Array.from({ length: pages }, () => readback(c)), secPass, suitePass(c)]);
+  assert.equal(result.status, 'PASS', JSON.stringify(result).slice(0, 1500));
+  assert.equal(result.files.length + result.deleted.length, TOTAL);
+  assert.ok(result.files.includes('walk/shot-232.png'));
+  assert.equal(calls.filter(isReadback).length, pages);
+});
+
+test('build: an implementer relay whose files_changed is a placeholder string -> no TypeError; git decides at review', async (t) => {
+  const c = bigChangeRepo(t);
+  const { result, calls } = await run('build', buildArgs(c.root), [{ ...work(c), files_changed: '<263 paths omitted>' }, codeReview(c), secPass, suitePass(c)],
+    { nonConforming: ['implement'] });
+  assert.equal(result.status, 'PASS', JSON.stringify(result).slice(0, 1500));
+  assert.equal(result.files.length + result.deleted.length, TOTAL);
+  assert.equal(calls.filter(isReadback).length, 0);
+});
+
 test('build control: a relayed changed list of all 263 entries is used as is, with no readback', async (t) => {
   const c = bigChangeRepo(t);
   const { result, calls } = await run('build', buildArgs(c.root), [work(c), codeReview(c), secPass, suitePass(c)]);
