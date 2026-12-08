@@ -100,6 +100,10 @@ let stateNote = stateNoteFor()
 const STATE = { head_before: { type: 'string' }, status_before: { type: 'array', items: { type: 'string' } }, head_after: { type: 'string' }, status_after: { type: 'array', items: { type: 'string' } } }
 const STATE_REQ = ['head_before', 'status_before', 'head_after', 'status_after']
 const COMP_LIST = 'relay inconsistency: the compliance reply did not carry blocking as a list of findings'
+// A compliance reply whose blocking is not a list failed to relay. Its drift still counts first when the pinned state came
+// back well-formed (40-hex heads, status lines as lists): a real move is HEAD_MOVED. A garbled state is the relay's failure.
+const stateRelayed = rep => [rep.head_before, rep.head_after].every(h => typeof h === 'string' && /^[0-9a-f]{40}$/.test(h)) &&
+  [rep.status_before, rep.status_after].every(s => Array.isArray(s) && s.every(l => typeof l === 'string'))
 const pinned = rep => [
   ...(rep.head_before === A.reviewed_sha && rep.head_after === A.reviewed_sha ? [] : [`HEAD was ${rep.head_before} before and ${rep.head_after} after, expected ${A.reviewed_sha}`]),
   ...dirty(rep.status_before, 'status_before').map(l => `dirty before: ${l}`),
@@ -911,11 +915,12 @@ if (C2) {
   }))
   comp = await reviewFile({ step: 'compliance', round: 1, out: cout, fb: compFb, res: comp, rec: compRec, rawName: 'compliance.json' })
   if (!comp || comp.blocked || comp.verdict === 'ERROR') return disclose({ status: 'BLOCKED', stage: 'compliance', checks, final_review: fin, compliance: comp })
-  // A reply that did not carry blocking as a list failed to relay: BLOCKED, before its (maybe garbled) heads are read as drift.
+  const compDrift = pinned(comp)
+  const compMoved = () => disclose({ status: 'HEAD_MOVED', stage: 'compliance', reason: 'compliance trace did not run on the clean reviewed commit: ' + compDrift.join('; '), checks, final_review: fin, compliance: comp })
+  if (compDrift.length && stateRelayed(comp)) return compMoved()
   if (!gateList(comp.blocking)) return disclose({ status: 'BLOCKED', stage: 'compliance', reason: COMP_LIST, checks, final_review: fin, compliance: comp })
   if (comp.blocking.length) comp.verdict = 'FAIL'
-  const compDrift = pinned(comp)
-  if (compDrift.length) return disclose({ status: 'HEAD_MOVED', stage: 'compliance', reason: 'compliance trace did not run on the clean reviewed commit: ' + compDrift.join('; '), checks, final_review: fin, compliance: comp })
+  if (compDrift.length) return compMoved()
   const reportOf = (status, extra = {}) => disclose({ status, contract: 2, feature_id: A.feature_id, base_commit: base, reviewed_sha: sha, manifest_sha256: A.manifest_sha256,
     design_commit: A.design_commit, approvals_sha256: A.approvals_sha256, checks, check_records: checks.map(c => ({ check_id: c.check_id, record_path: c.record_path, record_sha256: c.record_sha256 })),
     acceptance_ledger: acceptance, final_review: fin, compliance: comp, review_files: reviewFiles.slice(),
@@ -1141,11 +1146,12 @@ const comp = await reviewed('compliance', r => r, () => agent(
   `Around the setup, the trace and the cleanup (on the main repo, not the isolated checkout): ${stateNote}\n- ${RULES}`,
   { label: `opus spec compliance (${OPUS_TAG})`, phase: 'Final review', schema: COMPLY, model: 'opus', effort: 'high' }))
 if (!comp || comp.blocked || comp.verdict === 'ERROR') return disclose({ status: 'BLOCKED', stage: 'compliance', results, final_review: fin, compliance: comp })
-// A reply that did not carry blocking as a list failed to relay: BLOCKED, before its (maybe garbled) heads are read as drift.
+const compDrift = pinned(comp)
+const compMoved = () => disclose({ status: 'HEAD_MOVED', stage: 'compliance', reason: 'compliance trace did not run on the clean reviewed commit: ' + compDrift.join('; '), results, final_review: fin, compliance: comp })
+if (compDrift.length && stateRelayed(comp)) return compMoved()
 if (!gateList(comp.blocking)) return disclose({ status: 'BLOCKED', stage: 'compliance', reason: COMP_LIST, results, final_review: fin, compliance: comp })
 if (comp.blocking.length) comp.verdict = 'FAIL'
-const compDrift = pinned(comp)
-if (compDrift.length) return disclose({ status: 'HEAD_MOVED', stage: 'compliance', reason: 'compliance trace did not run on the clean reviewed commit: ' + compDrift.join('; '), results, final_review: fin, compliance: comp })
+if (compDrift.length) return compMoved()
 
 const failed = results.filter(r => r.status !== 'PASS')
 const status = fin.verdict !== 'PASS' || comp.verdict !== 'PASS' ? 'FAIL' : failed.length ? 'INCOMPLETE' : 'PASS'
