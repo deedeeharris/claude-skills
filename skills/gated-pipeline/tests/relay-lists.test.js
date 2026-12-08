@@ -290,11 +290,13 @@ test('verify: a compliance relay whose blocking is a placeholder string -> BLOCK
   assert.equal(calls.length, 4);
 });
 
-test('verify: a compliance relay with a placeholder blocking AND a moved head -> HEAD_MOVED first', async () => {
-  const { result } = await run('verify', verifyArgs, [preflight, proofs, finalReview, { ...compliance, blocking: '<OMITTED>', head_after: 'f'.repeat(40) }],
+test('verify: a garbled compliance relay (placeholder blocking, heads dropped) -> BLOCKED relay inconsistency, not HEAD_MOVED', async () => {
+  const { head_before, head_after, ...noHeads } = compliance;
+  const { result } = await run('verify', verifyArgs, [preflight, proofs, finalReview, { ...noHeads, blocking: '<OMITTED>' }],
     { nonConforming: ['codex spec compliance'] });
-  assert.equal(result.status, 'HEAD_MOVED');
+  assert.equal(result.status, 'BLOCKED');
   assert.equal(result.stage, 'compliance');
+  assert.match(result.reason, /relay inconsistency/);
 });
 
 test('verify: a relay whose status_after is a placeholder string is never clean -> HEAD_MOVED, no TypeError', async () => {
