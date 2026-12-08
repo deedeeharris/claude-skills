@@ -547,7 +547,8 @@ with F = the blob. `--out` writes this output, including `design_paths: [source.
   the same function to check them. A failed step is BLOCKED at stage `review` with code
   `E_CHANGED_LIST`, and so is a page whose count, numbering or checksum does not match. This
   guards against a relay mistake, not an adversary. A list containing write-json's unreadable
-  sentinel (`X`, `../GP_UNREADABLE_PATH`) is read back too. A read-back list is disclosed as
+  sentinel (`X`, `../GP_UNREADABLE_PATH`) is read back too, and so is an empty list: git, not a
+  relay, decides that a change is empty. A read-back list is disclosed as
   `review.changed_source: "git readback"`. Completion re-derives the change from git anyway (6.5).
   The other relayed lists are guarded the same way. A list of findings that is not a list of
   objects is a relay inconsistency in every stage. If a security or compliance `blocking`, or a

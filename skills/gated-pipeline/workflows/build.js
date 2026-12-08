@@ -814,7 +814,7 @@ async function changedFromGit(round, head) {
     const from = (page - 1) * CHANGED_PAGE
     const where = `page ${page} of git's changed list ${base}..${head}`
     const rep = await agent(
-      `Read back ${where} (entries ${from} to ${from + CHANGED_PAGE - 1}): the review reply did not carry the list. ${EXEC_NOTE}` +
+      `Read back ${where} (up to ${CHANGED_PAGE} entries from entry ${from}; the last page may hold fewer): the review reply did not carry the list. ${EXEC_NOTE}` +
       execBlock(changedBlock(head, from)) + `\n- ${RULES}`,
       { label: `changed list ${round}.${page}`, phase: 'Review', schema: EXEC, effort: 'low' })
     if (!rep || rep.blocked || rep.exit_code !== 0) return { error: `${where} failed (exit ${rep ? rep.exit_code : 'none'})${rep && rep.note ? `: ${rep.note}` : ''}` }
@@ -968,11 +968,13 @@ for (let round = 1; round <= MAX + 1; round++) {
   const r = await review(round)
   if (!r || r.blocked || r.verdict === 'ERROR' || (r.verdict === 'NEEDS_HUMAN' && !r.confirmed_findings.length && !disagreementOnly(r))) return disclose({ status: 'BLOCKED', stage: 'review', round, review: r, history })
   if (!/^[0-9a-f]{40}$/.test(r.head_sha)) return disclose({ status: 'BLOCKED', stage: 'review', round, reason: 'review did not report a 40-hex head_sha', review: r, history })
-  if (!changedList(r.changed)) {
-    log(`round ${round}: the review reply did not carry git's changed list as a list; reading it from git`)
+  // An empty list is read back too: a relay may hand back [] for a list too long to carry, and git decides "no change".
+  if (!changedList(r.changed) || !r.changed.length) {
+    log(`round ${round}: the review reply did not carry git's changed list as a non-empty list; reading it from git`)
     const rb = await changedFromGit(round, r.head_sha)
     if (rb.error) return disclose({ status: 'BLOCKED', stage: 'review', code: 'E_CHANGED_LIST', round,
-      reason: `the review reply did not carry the changed list ${base}..${r.head_sha} as a list of { status, path }, and reading it back from git failed: ${rb.error}`, review: r, history })
+      reason: `the review reply did not carry the changed list ${base}..${r.head_sha} as a list of { status, path }, and reading it back from git failed: ${rb.error}`, review: r, history,
+      ...(C2 ? { plan_identity: PLAN_IDENTITY, test_first: TEST_FIRST, scope: scopeOut() } : {}) })
     r.changed = rb.changed
     r.changed_source = 'git readback'
   }
