@@ -548,10 +548,11 @@ with F = the blob. `--out` writes this output, including `design_paths: [source.
   `E_CHANGED_LIST`, and so is a page whose count, numbering or checksum does not match. This
   guards against a relay mistake, not an adversary. A list containing write-json's unreadable
   sentinel (`X`, `../GP_UNREADABLE_PATH`) is read back too, and so is an empty list: git, not a
-  relay, decides that a change is empty. A well-formed list that misses a path an agent reported
-  changing since the last review is also read back. That check is partial: a relay that drops
-  only paths no agent named still passes here, and completion's E_SCOPE check catches that.
-  An implementer or fixer `files_changed`/`files_deleted` that is not a list is skipped. A read-back list is disclosed as
+  relay, decides that a change is empty. Known gap: a relay that cuts the list short with no
+  marker, keeping every entry well-formed, is not detected at build; completion re-derives the
+  change from git and refuses an out-of-scope path (`E_SCOPE`). In an implementer or fixer
+  `files_changed`/`files_deleted`, a value that is not a list is skipped, and so is any entry
+  that is not a string. Those lists are advisory. A read-back list is disclosed as
   `review.changed_source: "git readback"`. Completion re-derives the change from git anyway (6.5).
   The other relayed lists are guarded the same way. A list of findings that is not a list of
   objects is a relay inconsistency in every stage. If a security or compliance `blocking`, or a

@@ -693,15 +693,14 @@ if (!work || work.blocked) return disclose({ status: 'BLOCKED', stage: 'implemen
 const base = A.base_commit || work.base_commit || ''
 const files = new Set()
 const deleted = new Set()
-// The agents' file lists are advisory (git's list replaces them at review); one that is not a list of strings, such as a
-// relay's placeholder for a long list, is skipped, never read. reported: the paths an agent said it changed (and did not
-// delete) since the last review, which the review's changed list must hold.
-const reported = new Set()
+// The agents' file lists are advisory (git's list replaces them at review). A value that is not a list, such as a
+// relay's placeholder for a long list, is skipped, and so is any entry of a list that is not a string; the string
+// entries still count, so the pre-review unsafe() check sees them.
 function track(w) {
   for (const [k, on, off] of [['files_changed', files, deleted], ['files_deleted', deleted, files]]) {
     if (w[k] == null) continue
-    if (!strList(w[k])) { log(`${k} was not relayed as a list of paths; git's list decides at review`); continue }
-    w[k].forEach(f => { on.add(f); off.delete(f); if (k === 'files_changed') reported.add(f); else reported.delete(f) })
+    if (!strList(w[k])) log(`${k} was not relayed as a list of paths; git's list decides at review`)
+    if (Array.isArray(w[k])) w[k].filter(f => typeof f === 'string').forEach(f => { on.add(f); off.delete(f) })
   }
 }
 track(work)
@@ -976,15 +975,9 @@ for (let round = 1; round <= MAX + 1; round++) {
   if (!r || r.blocked || r.verdict === 'ERROR' || (r.verdict === 'NEEDS_HUMAN' && !r.confirmed_findings.length && !disagreementOnly(r))) return disclose({ status: 'BLOCKED', stage: 'review', round, review: r, history })
   if (!/^[0-9a-f]{40}$/.test(r.head_sha)) return disclose({ status: 'BLOCKED', stage: 'review', round, reason: 'review did not report a 40-hex head_sha', review: r, history })
   // An empty list is read back too: a relay may hand back [] for a list too long to carry, and git decides "no change".
-  // So is a list that misses a path an agent reported changing since the last review (reported): a relay may cut a long
-  // list short without a marker. That check is partial: a cut that drops only paths no agent named is not seen here
-  // (completion re-derives the change from git in any case, design 6.5). A path an agent changed and then reverted costs
-  // one readback, never a wrong result: git's list decides.
-  const relayedPaths = changedList(r.changed) ? new Set(r.changed.map(c => c.path)) : null
-  const missed = relayedPaths ? [...reported].filter(p => !relayedPaths.has(p)) : []
-  reported.clear()
-  if (!changedList(r.changed) || !r.changed.length || missed.length) {
-    if (missed.length) log(`round ${round}: the relayed changed list misses ${missed.length} path(s) the agents reported`)
+  // A list cut short with no marker, every entry well-formed, is not detected here; completion re-derives the change
+  // from git (design 6.5) and refuses an out-of-scope path there.
+  if (!changedList(r.changed) || !r.changed.length) {
     log(`round ${round}: the review reply did not carry git's changed list as a non-empty list; reading it from git`)
     const rb = await changedFromGit(round, r.head_sha)
     if (rb.error) return disclose({ status: 'BLOCKED', stage: 'review', code: 'E_CHANGED_LIST', round,
