@@ -201,7 +201,8 @@ const specDraft = { blocked: false, path: '/state/design/spec.md', summary: 'ok'
 test('design: a review relay with a non-object finding -> BLOCKED (relay inconsistency), no TypeError', async () => {
   const { result } = await run('design', designArgs, [prdDraft, { ...docReview, findings: ['[12 findings truncated by relay]'] }], { nonConforming: ['codex prd review 1'] });
   assert.equal(result.status, 'BLOCKED');
-  assert.match(result.review.reason, /relay inconsistency/);
+  assert.equal(result.prd.stage, 'prd review');
+  assert.match(result.prd.review.reason, /relay inconsistency/);
 });
 
 test('design control: a review relay with real findings is gated as before', async () => {
@@ -237,6 +238,14 @@ test('verify: a compliance relay whose blocking is a placeholder string -> BLOCK
 test('verify: a relay whose status_after is a placeholder string is never clean -> HEAD_MOVED, no TypeError', async () => {
   const { result } = await run('verify', verifyArgs, [preflight, { ...proofs, status_after: '[300 lines truncated by relay]' }],
     { nonConforming: ['acceptance proofs'] });
+  assert.equal(result.status, 'HEAD_MOVED');
+  assert.equal(result.stage, 'acceptance proofs');
+  assert.match(result.reason, /status_after/);
+});
+
+test('verify: a relay that drops status_after is never clean -> HEAD_MOVED', async () => {
+  const { status_after, ...noStatus } = proofs;
+  const { result } = await run('verify', verifyArgs, [preflight, noStatus, finalReview, compliance, gate], { nonConforming: ['acceptance proofs'] });
   assert.equal(result.status, 'HEAD_MOVED');
   assert.equal(result.stage, 'acceptance proofs');
   assert.match(result.reason, /status_after/);
