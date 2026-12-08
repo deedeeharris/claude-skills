@@ -542,9 +542,12 @@ with F = the blob. `--out` writes this output, including `design_paths: [source.
   that is not a list of `{ status, path }`. A relay that cannot carry a long list (a build of
   263 paths) hands back a placeholder string, a list cut short with a marker entry, or no field.
   Build then reads git's list again through a deterministic gp-exec step
-  (`git diff --name-status --no-renames -z`), in pages of 100 numbered entries, with the total
-  counted by the script. A failed step, or a page whose count, numbering or entries do not match,
-  is BLOCKED at stage `review` with code `E_CHANGED_LIST`. A read-back list is disclosed as
+  (`git diff --name-status --no-renames -z`), in pages of 100 numbered entries. The script also
+  prints the total and an FNV-1a checksum of the page and of the whole list. The workflow uses
+  the same function to check them. A failed step is BLOCKED at stage `review` with code
+  `E_CHANGED_LIST`, and so is a page whose count, numbering or checksum does not match. This
+  guards against a relay mistake, not an adversary. A list containing write-json's unreadable
+  sentinel (`X`, `../GP_UNREADABLE_PATH`) is read back too. A read-back list is disclosed as
   `review.changed_source: "git readback"`. Completion re-derives the change from git anyway (6.5).
   The other relayed lists are guarded the same way. A list of findings that is not a list of
   objects is a relay inconsistency in every stage. If a security or compliance `blocking`, or a
