@@ -133,6 +133,34 @@ test('build negative control: a readback page that lost entries -> BLOCKED E_CHA
   assert.equal(calls.length, 4, 'no security, suite or fix step runs on an unknown change');
 });
 
+test('build negative control: a readback page with a rewritten entry (count and numbering kept) -> BLOCKED E_CHANGED_LIST', async (t) => {
+  const c = bigChangeRepo(t);
+  const rewrite = scriptStep(r => ({ stdout: r.stdout.replace('"path":"src/m15.js"', '"path":"secrets/prod.env"'), exit_code: r.exit_code }), { cwd: c.root, env: gitEnv() });
+  const { result, calls } = await buildWith(t, c, { ...codeReview(c), changed: '<OMITTED: see note>' }, { readbacks: [rewrite] });
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.code, 'E_CHANGED_LIST');
+  assert.match(result.reason, /page 1/);
+  assert.equal(calls.length, 3);
+});
+
+test('build negative control: a readback page with a changed status letter -> BLOCKED E_CHANGED_LIST', async (t) => {
+  const c = bigChangeRepo(t);
+  const flip = scriptStep(r => ({ stdout: r.stdout.replace('"status":"D","path":"old.js"', '"status":"M","path":"old.js"'), exit_code: r.exit_code }), { cwd: c.root, env: gitEnv() });
+  const { result } = await buildWith(t, c, { ...codeReview(c), changed: '<OMITTED: see note>' }, { readbacks: [flip] });
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.code, 'E_CHANGED_LIST');
+});
+
+test('build: a checked fallback record whose changed list held a marker (write-json prints it as the unreadable sentinel) -> git readback, PASS', async (t) => {
+  const c = bigChangeRepo(t);
+  const cut = [...c.changed.slice(0, 50), { status: 'X', path: '../GP_UNREADABLE_PATH' }];
+  const { result, calls } = await run('build', buildArgs(c.root), [work(c), { ...codeReview(c), changed: cut },
+    ...Array.from({ length: pages }, () => readback(c)), secPass, suitePass(c)]);
+  assert.equal(result.status, 'PASS', JSON.stringify(result).slice(0, 1500));
+  assert.equal(result.files.length + result.deleted.length, TOTAL);
+  assert.equal(calls.filter(isReadback).length, pages);
+});
+
 test('build negative control: a readback that relays a placeholder instead of stdout -> BLOCKED E_CHANGED_LIST', async (t) => {
   const c = bigChangeRepo(t);
   const { result } = await buildWith(t, c, { ...codeReview(c), changed: '<OMITTED: see note>' },
@@ -176,6 +204,15 @@ test('build: a suite relay whose status_before is a placeholder string is never 
   assert.equal(result.status, 'BLOCKED');
   assert.equal(result.stage, 'suite');
   assert.match(result.reason, /status_before/);
+});
+
+test('build: a codex relay with a non-ok outcome and verdict_reasons as a placeholder string -> BLOCKED, no TypeError', async (t) => {
+  const c = bigChangeRepo(t);
+  const { result } = await run('build', buildArgs(c.root), [work(c), { ...codeReview(c), verdict: 'ERROR', outcome: 'timeout', verdict_reasons: '<OMITTED: see note>' }],
+    { nonConforming: ['codex review 1'] });
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.stage, 'review');
+  assert.match(result.review.reason, /codex-review outcome timeout/);
 });
 
 test('build: a review relay with a non-object finding -> BLOCKED (relay inconsistency), no TypeError', async (t) => {
@@ -279,7 +316,7 @@ test('land: a PR relay whose files_after_review holds a non-string entry -> HEAD
   assert.deepEqual(result.unreviewed, ['(files after review not reported)']);
 });
 
-test('land control: files_after_review with only state paths is still accepted', async () => {
+test('land control: a real files_after_review list is still read (app.js is unreviewed)', async () => {
   const pr = { blocked: false, url: 'https://github.com/o/r/pull/1', number: 1, head_sha: moved, reviewed_is_ancestor: true, files_after_review: ['app.js'] };
   const { result } = await run('land', landArgs, [gate, pr]);
   assert.equal(result.status, 'HEAD_MOVED');
