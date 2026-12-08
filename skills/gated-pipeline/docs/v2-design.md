@@ -552,7 +552,8 @@ with F = the blob. `--out` writes this output, including `design_paths: [source.
   `review.changed_source: "git readback"`. Completion re-derives the change from git anyway (6.5).
   The other relayed lists are guarded the same way. A list of findings that is not a list of
   objects is a relay inconsistency in every stage. If a security or compliance `blocking`, or a
-  suite's `failures` or `other_failures`, is not a list, the stage is BLOCKED. A `status_before`
+  suite's `failures` or `other_failures`, is not a list, the stage is BLOCKED (for compliance,
+  with any drift the relayed state shows named in the reason). A `status_before`
   or `status_after` that is not a list of lines is never clean. In land, a `files_after_review`
   that is not a list of strings is "not reported" (HEAD_MOVED).
 - Test-first is a certified property of a `contract: 2` build (the plan's "red log at a commit
