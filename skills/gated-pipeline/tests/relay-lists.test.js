@@ -112,6 +112,24 @@ test('build: a relay that drops the changed field -> git readback, PASS with all
   assert.equal(calls.filter(isReadback).length, pages);
 });
 
+test('build: a relay that hands back an empty changed list for a long change -> git readback, PASS with all 263 paths', async (t) => {
+  const c = bigChangeRepo(t);
+  const { result, calls } = await run('build', buildArgs(c.root), [work(c), { ...codeReview(c), changed: [] },
+    ...Array.from({ length: pages }, () => readback(c)), secPass, suitePass(c)]);
+  assert.equal(result.status, 'PASS', JSON.stringify(result).slice(0, 1500));
+  assert.equal(result.files.length + result.deleted.length, TOTAL);
+  assert.equal(calls.filter(isReadback).length, pages);
+});
+
+test('build control: an empty changed list that git confirms -> BLOCKED, git shows no change', async (t) => {
+  const c = bigChangeRepo(t);
+  const same = { ...c, head: c.base };
+  const { result, calls } = await run('build', buildArgs(c.root), [work(same), { ...codeReview(same), changed: [] }, readback(same)]);
+  assert.equal(result.status, 'BLOCKED');
+  assert.match(result.reason, /git shows no change/);
+  assert.equal(calls.filter(isReadback).length, 1);
+});
+
 test('build control: a relayed changed list of all 263 entries is used as is, with no readback', async (t) => {
   const c = bigChangeRepo(t);
   const { result, calls } = await run('build', buildArgs(c.root), [work(c), codeReview(c), secPass, suitePass(c)]);
@@ -270,6 +288,13 @@ test('verify: a compliance relay whose blocking is a placeholder string -> BLOCK
   assert.equal(result.stage, 'compliance');
   assert.match(result.reason, /blocking/);
   assert.equal(calls.length, 4);
+});
+
+test('verify: a compliance relay with a placeholder blocking AND a moved head -> HEAD_MOVED first', async () => {
+  const { result } = await run('verify', verifyArgs, [preflight, proofs, finalReview, { ...compliance, blocking: '<OMITTED>', head_after: 'f'.repeat(40) }],
+    { nonConforming: ['codex spec compliance'] });
+  assert.equal(result.status, 'HEAD_MOVED');
+  assert.equal(result.stage, 'compliance');
 });
 
 test('verify: a relay whose status_after is a placeholder string is never clean -> HEAD_MOVED, no TypeError', async () => {
