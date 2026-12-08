@@ -90,16 +90,20 @@ const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && pat
 if ((A.clean_ignore || []).some(p => !SAFE.test(p) || ABS.test(p))) return { status: 'BLOCKED', reason: 'clean_ignore entries must be repo-relative paths of safe characters' }
 let IGNORE = (A.clean_ignore || []).map(p => p.replace(/\\/g, '/').replace(/^\.\//, ''))
 const ignored = p => IGNORE.some(i => p === i || p === i.replace(/\/$/, '') || p.startsWith(i.endsWith('/') ? i : i + '/'))
-const dirty = lines => (lines || []).filter(l => l.trim() && !l.slice(3).split(' -> ').map(s => s.replace(/^"|"$/g, '')).every(ignored))
+// A status relayed as anything but a list of lines (a placeholder such as "<OMITTED>", a summary) is never clean.
+const dirty = (lines, name = 'status') => (!Array.isArray(lines) || lines.some(l => typeof l !== 'string')
+  ? [`(${name} was not relayed as a list of status lines)`]
+  : lines.filter(l => l.trim() && !l.slice(3).split(' -> ').map(s => s.replace(/^"|"$/g, '')).every(ignored)))
 const stateNoteFor = () => `Immediately before AND immediately after, run git -C ${q(A.repo)} rev-parse HEAD and git -C ${q(A.repo)} status --porcelain --untracked-files=all -- . ${IGNORE.map(i => q(':!' + i)).join(' ')}; ` +
   'report them as head_before, status_before (one array entry per output line), head_after, status_after. Do not clean, stash or change anything yourself.'
 let stateNote = stateNoteFor()
 const STATE = { head_before: { type: 'string' }, status_before: { type: 'array', items: { type: 'string' } }, head_after: { type: 'string' }, status_after: { type: 'array', items: { type: 'string' } } }
 const STATE_REQ = ['head_before', 'status_before', 'head_after', 'status_after']
+const COMP_LIST = 'relay inconsistency: the compliance reply did not carry blocking as a list of findings'
 const pinned = rep => [
   ...(rep.head_before === A.reviewed_sha && rep.head_after === A.reviewed_sha ? [] : [`HEAD was ${rep.head_before} before and ${rep.head_after} after, expected ${A.reviewed_sha}`]),
-  ...dirty(rep.status_before).map(l => `dirty before: ${l}`),
-  ...dirty(rep.status_after).map(l => `dirty after: ${l}`),
+  ...dirty(rep.status_before, 'status_before').map(l => `dirty before: ${l}`),
+  ...dirty(rep.status_after, 'status_after').map(l => `dirty after: ${l}`),
 ]
 // Config values that reach shell commands must be plain tokens.
 if (A.codex_model && !/^[A-Za-z0-9._-]+$/.test(A.codex_model)) return { status: 'BLOCKED', reason: 'codex_model must match [A-Za-z0-9._-]' }
@@ -238,10 +242,13 @@ function gateOf(kind, reply, findings, modelVerdict) {
     other_findings: findings.filter(x => !confirmed.includes(x) && x.validation_status !== 'refuted') }
 }
 const gateBlocked = (reply, reason) => ({ ...reply, blocked: true, reason })
+// A relayed list of findings is a list of objects. A relay that cannot carry a long list hands back a placeholder
+// string, a list cut short with a marker entry, or no field: that is a relay inconsistency, never a list to read.
+const gateList = v => Array.isArray(v) && v.every(x => x !== null && typeof x === 'object' && !Array.isArray(x))
 // Codex: the relay copied result.json field by field; its verdict must be the one computeVerdict gives for its findings.
 function gateCodex(kind, reply) {
   if (!reply || reply.blocked) return reply
-  if (!Array.isArray(reply.findings) || !('model_verdict' in reply)) return gateBlocked(reply, 'relay inconsistency: the reply lacks findings or model_verdict')
+  if (!gateList(reply.findings) || !('model_verdict' in reply)) return gateBlocked(reply, 'relay inconsistency: the reply lacks findings or model_verdict')
   if (reply.outcome !== 'ok' || reply.unable_to_review != null) return gateBlocked(reply, `codex-review outcome ${reply.outcome}` +
     `${reply.unable_to_review != null ? `, unable_to_review: ${reply.unable_to_review}` : ''}, verdict ${reply.verdict}: ${(reply.verdict_reasons || []).join('; ')}`)
   const findings = reply.findings.map(x => ({ id: gateStr(x.id), severity: x.severity, confidence: x.confidence, iso_property: x.iso_property ?? null,
@@ -256,7 +263,7 @@ function gateCodex(kind, reply) {
 // 0.5-0.8 finding is left, so the rule's pre-verdict there is always PASS and the fallback never disagrees with itself.
 function gateFallback(kind, reply) {
   if (!reply || reply.blocked) return reply
-  if (!Array.isArray(reply.findings)) return gateBlocked(reply, 'relay inconsistency: the fallback reply lacks findings')
+  if (!gateList(reply.findings)) return gateBlocked(reply, 'relay inconsistency: the fallback reply lacks findings')
   const text = typeof reply.record_path !== 'string'
   const findings = reply.findings.map((x, i) => ({ id: `F${i + 1}`, severity: x.severity, confidence: Number(x.confidence) || 0,
     iso_property: kind === 'implementation' ? null : x.iso_property ?? null, validation_status: gateBig(x) ? 'confirmed' : 'not_required',
@@ -904,6 +911,7 @@ if (C2) {
   }))
   comp = await reviewFile({ step: 'compliance', round: 1, out: cout, fb: compFb, res: comp, rec: compRec, rawName: 'compliance.json' })
   if (!comp || comp.blocked || comp.verdict === 'ERROR') return disclose({ status: 'BLOCKED', stage: 'compliance', checks, final_review: fin, compliance: comp })
+  if (!gateList(comp.blocking)) return disclose({ status: 'BLOCKED', stage: 'compliance', reason: COMP_LIST, checks, final_review: fin, compliance: comp })
   if (comp.blocking.length) comp.verdict = 'FAIL'
   const compDrift = pinned(comp)
   if (compDrift.length) return disclose({ status: 'HEAD_MOVED', stage: 'compliance', reason: 'compliance trace did not run on the clean reviewed commit: ' + compDrift.join('; '), checks, final_review: fin, compliance: comp })
@@ -1132,6 +1140,7 @@ const comp = await reviewed('compliance', r => r, () => agent(
   `Around the setup, the trace and the cleanup (on the main repo, not the isolated checkout): ${stateNote}\n- ${RULES}`,
   { label: `opus spec compliance (${OPUS_TAG})`, phase: 'Final review', schema: COMPLY, model: 'opus', effort: 'high' }))
 if (!comp || comp.blocked || comp.verdict === 'ERROR') return disclose({ status: 'BLOCKED', stage: 'compliance', results, final_review: fin, compliance: comp })
+if (!gateList(comp.blocking)) return disclose({ status: 'BLOCKED', stage: 'compliance', reason: COMP_LIST, results, final_review: fin, compliance: comp })
 if (comp.blocking.length) comp.verdict = 'FAIL'
 const compDrift = pinned(comp)
 if (compDrift.length) return disclose({ status: 'HEAD_MOVED', stage: 'compliance', reason: 'compliance trace did not run on the clean reviewed commit: ' + compDrift.join('; '), results, final_review: fin, compliance: comp })
