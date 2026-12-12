@@ -88,7 +88,10 @@ const ABS0 = /^([A-Za-z]:|[\/\\])/
 if ((A.clean_ignore || []).some(p => !SAFE.test(p) || ABS0.test(p))) return { status: 'BLOCKED', reason: 'clean_ignore entries must be repo-relative paths of safe characters' }
 const IGNORE = (A.clean_ignore || []).map(p => p.replace(/\\/g, '/').replace(/^\.\//, ''))
 const ignored = p => IGNORE.some(i => p === i || p === i.replace(/\/$/, '') || p.startsWith(i.endsWith('/') ? i : i + '/'))
-const dirty = lines => (lines || []).filter(l => l.trim() && !l.slice(3).split(' -> ').map(s => s.replace(/^"|"$/g, '')).every(ignored))
+// A status relayed as anything but a list of lines (a placeholder such as "<OMITTED>", a summary) is never clean.
+const dirty = (lines, name = 'status') => (!Array.isArray(lines) || lines.some(l => typeof l !== 'string')
+  ? [`(${name} was not relayed as a list of status lines)`]
+  : lines.filter(l => l.trim() && !l.slice(3).split(' -> ').map(s => s.replace(/^"|"$/g, '')).every(ignored)))
 const stateNoteAt = dir => `Immediately before AND immediately after, run git -C ${q(dir)} rev-parse HEAD and git -C ${q(dir)} status --porcelain --untracked-files=all -- . ${IGNORE.map(i => q(':!' + i)).join(' ')}; ` +
   'report them as head_before, status_before (one array entry per output line), head_after, status_after. Do not clean, stash or change anything yourself.'
 // Endpoint checks cannot see a checkout swapped and restored mid-run. suite_isolated=true closes that by running the suite in a
@@ -97,8 +100,8 @@ if (A.isolated_setup !== undefined && (typeof A.isolated_setup !== 'string' || /
 const STATE = { head_before: { type: 'string' }, status_before: { type: 'array', items: { type: 'string' } }, head_after: { type: 'string' }, status_after: { type: 'array', items: { type: 'string' } } }
 const pinned = (rep, sha) => [
   ...(rep.head_before === sha && rep.head_after === sha ? [] : [`HEAD was ${rep.head_before} before and ${rep.head_after} after, expected ${sha}`]),
-  ...dirty(rep.status_before).map(l => `dirty before: ${l}`),
-  ...dirty(rep.status_after).map(l => `dirty after: ${l}`),
+  ...dirty(rep.status_before, 'status_before').map(l => `dirty before: ${l}`),
+  ...dirty(rep.status_after, 'status_after').map(l => `dirty after: ${l}`),
 ]
 const rulesFor = (liveBudgetMin, extra) => [
   `Repo: ${A.repo}. Work ONLY on branch ${A.work_branch}; never touch other branches, never push or merge the trunk.`,
@@ -246,12 +249,15 @@ function gateOf(kind, reply, findings, modelVerdict) {
     other_findings: findings.filter(x => !confirmed.includes(x) && x.validation_status !== 'refuted') }
 }
 const gateBlocked = (reply, reason) => ({ ...reply, blocked: true, reason })
+// A relayed list of findings is a list of objects. A relay that cannot carry a long list hands back a placeholder
+// string, a list cut short with a marker entry, or no field: that is a relay inconsistency, never a list to read.
+const gateList = v => Array.isArray(v) && v.every(x => x !== null && typeof x === 'object' && !Array.isArray(x))
 // Codex: the relay copied result.json field by field; its verdict must be the one computeVerdict gives for its findings.
 function gateCodex(kind, reply) {
   if (!reply || reply.blocked) return reply
-  if (!Array.isArray(reply.findings) || !('model_verdict' in reply)) return gateBlocked(reply, 'relay inconsistency: the reply lacks findings or model_verdict')
+  if (!gateList(reply.findings) || !('model_verdict' in reply)) return gateBlocked(reply, 'relay inconsistency: the reply lacks findings or model_verdict')
   if (reply.outcome !== 'ok' || reply.unable_to_review != null) return gateBlocked(reply, `codex-review outcome ${reply.outcome}` +
-    `${reply.unable_to_review != null ? `, unable_to_review: ${reply.unable_to_review}` : ''}, verdict ${reply.verdict}: ${(reply.verdict_reasons || []).join('; ')}`)
+    `${reply.unable_to_review != null ? `, unable_to_review: ${reply.unable_to_review}` : ''}, verdict ${reply.verdict}: ${(Array.isArray(reply.verdict_reasons) ? reply.verdict_reasons : [gateStr(reply.verdict_reasons)]).join('; ')}`)
   const findings = reply.findings.map(x => ({ id: gateStr(x.id), severity: x.severity, confidence: x.confidence, iso_property: x.iso_property ?? null,
     validation_status: gateStr(x.validation_status), title: gateStr(x.claim), detail: gateStr(x.evidence), location: gateLoc(x.location) }))
   const g = gateOf(kind, reply, findings, reply.model_verdict)
@@ -264,7 +270,7 @@ function gateCodex(kind, reply) {
 // 0.5-0.8 finding is left, so the rule's pre-verdict there is always PASS and the fallback never disagrees with itself.
 function gateFallback(kind, reply) {
   if (!reply || reply.blocked) return reply
-  if (!Array.isArray(reply.findings)) return gateBlocked(reply, 'relay inconsistency: the fallback reply lacks findings')
+  if (!gateList(reply.findings)) return gateBlocked(reply, 'relay inconsistency: the fallback reply lacks findings')
   const text = typeof reply.record_path !== 'string'
   const findings = reply.findings.map((x, i) => ({ id: `F${i + 1}`, severity: x.severity, confidence: Number(x.confidence) || 0,
     iso_property: kind === 'implementation' ? null : x.iso_property ?? null, validation_status: gateBig(x) ? 'confirmed' : 'not_required',
@@ -455,6 +461,7 @@ const EXEC_NOTE = 'Run the gp-exec block below verbatim with the Bash tool, in t
 const ONE_CALL_S = 570
 const RUN_GRACE_S = 15
 const overCall = (label, seconds) => seconds > ONE_CALL_S ? `${label} can take up to ${seconds} s and cannot finish inside one foreground Bash call (600 s); shorten its frozen limit` : ''
+const strList = v => Array.isArray(v) && v.every(x => typeof x === 'string')
 const jsonLines = s => String(s || '').split('\n').map(l => { try { const v = JSON.parse(l); return v && typeof v === 'object' && !Array.isArray(v) ? v : null } catch { return null } }).filter(Boolean)
 const shaOf = (s, file) => ((String(s || '').split('\n').map(l => /^([0-9a-f]{64}) [ *](.+)$/.exec(l)).find(m => m && m[2] === file)) || [])[1]
 const HEX64 = /^[0-9a-f]{64}$/
@@ -686,9 +693,15 @@ if (!work || work.blocked) return disclose({ status: 'BLOCKED', stage: 'implemen
 const base = A.base_commit || work.base_commit || ''
 const files = new Set()
 const deleted = new Set()
+// The agents' file lists are advisory (git's list replaces them at review). A value that is not a list, such as a
+// relay's placeholder for a long list, is skipped, and so is any entry of a list that is not a string; the string
+// entries still count, so the pre-review unsafe() check sees them.
 function track(w) {
-  (w.files_changed || []).forEach(f => { files.add(f); deleted.delete(f) });
-  (w.files_deleted || []).forEach(f => { deleted.add(f); files.delete(f) })
+  for (const [k, on, off] of [['files_changed', files, deleted], ['files_deleted', deleted, files]]) {
+    if (w[k] == null) continue
+    if (!strList(w[k])) log(`${k} was not relayed as a list of paths; git's list decides at review`)
+    if (Array.isArray(w[k])) w[k].filter(f => typeof f === 'string').forEach(f => { on.add(f); off.delete(f) })
+  }
 }
 track(work)
 const ABS = /^([A-Za-z]:|[\/\\])/
@@ -772,11 +785,67 @@ function scopePrep(dir) {
     `git -C ${q(A.repo)} diff --binary --no-renames ${base} "$H" > ${q(dir + '/change.patch')}`,
     `git -C ${q(A.repo)} worktree add --detach ${q(dir + '/wt')} ${base}`,
     `git -C ${q(dir + '/wt')} apply --index ${q(dir + '/change.patch')}`,
-    'echo "changed:"', `git -C ${q(A.repo)} diff --name-status --no-renames ${base} "$H"`,
+    'echo "changed:"', `git -C ${q(A.repo)} -c core.quotePath=false diff --name-status --no-renames ${base} "$H"`,
   ].join('\n')
 }
 const scopeNote = dir => 'Report head_sha (the head_sha: line setup printed; it pins the head, and every later step uses it, never HEAD) and changed ' +
   `(every line setup printed after changed:, a status letter and a repo-relative path). The checkout ${dir}/wt holds the whole change ${base}..head_sha as uncommitted edits.\n`
+// The changed list is git's: setup prints it and the review reply (or the checked fallback record) carries it back. A
+// relay that cannot carry a long list (a build of 263 paths) hands back a placeholder string, a list cut short with a
+// marker entry, or no field; such a value is never read. Build then reads git's list for base..head_sha again through
+// a deterministic step that prints it in pages of CHANGED_PAGE entries, each entry numbered, with the total, a checksum
+// of the page and one of the whole list computed by the script (changedSum, the same function on both sides), so a page
+// that a relay shortened, summarised or rewrote BLOCKS (E_CHANGED_LIST) instead of being trusted. The checksum guards
+// against relay mistakes, not an adversary; completion re-derives the change from git in any case (design 6.5).
+// write-json.js --check prints an unreadable changed entry of a fallback record as status X and ../GP_UNREADABLE_PATH:
+// that list is read back from git too.
+const CHANGED_PAGE = 100
+const CHANGED_PAGES_MAX = 50
+const changedList = v => Array.isArray(v) && v.every(c => c !== null && typeof c === 'object' && typeof c.status === 'string' && /^[A-WYZ][0-9]{0,3}$/.test(c.status) &&
+  typeof c.path === 'string' && c.path !== '' && c.path !== '../GP_UNREADABLE_PATH')
+// FNV-1a (32 bit) over "status<TAB>path<LF>" of each entry, in order. Written with double quotes only: its source text
+// also runs inside the single-quoted node -e script below.
+const changedSum = es => { let h = 0x811c9dc5; for (const e of es) { const s = e.status + "\t" + e.path + "\n"; for (let k = 0; k < s.length; k++) h = Math.imul(h ^ s.charCodeAt(k), 16777619) >>> 0 } return h.toString(16).padStart(8, "0") }
+const CHANGED_JS = `const S=${changedSum};const f=require("fs").readFileSync(0,"utf8").split("\\0");f.pop();const n=f.length/2,a=+process.argv[1],b=Math.min(n,a+(+process.argv[2]));` +
+  'const all=[];for(let i=0;i<n;i++)all.push({status:f[2*i],path:f[2*i+1]});' +
+  'console.log(JSON.stringify({gp_changed_count:n,gp_changed_sum:S(all),gp_changed_page_sum:S(all.slice(a,b))}));' +
+  'for(let i=a;i<b;i++)console.log(JSON.stringify({gp_changed:{i,status:all[i].status,path:all[i].path}}))'
+const changedBlock = (head, from) => ['set -e -o pipefail',
+  `git -C ${q(A.repo)} diff --name-status --no-renames -z ${base} ${head} | node -e ${q(CHANGED_JS)} ${from} ${CHANGED_PAGE}`].join('\n')
+async function changedFromGit(round, head) {
+  const got = []
+  let n = null
+  let sum = null
+  for (let page = 1; n === null || got.length < n; page++) {
+    const from = (page - 1) * CHANGED_PAGE
+    const where = `page ${page} of git's changed list ${base}..${head}`
+    const rep = await agent(
+      `Read back ${where} (up to ${CHANGED_PAGE} entries from entry ${from}; the last page may hold fewer): the review reply did not carry the list. ${EXEC_NOTE}` +
+      execBlock(changedBlock(head, from)) + `\n- ${RULES}`,
+      { label: `changed list ${round}.${page}`, phase: 'Review', schema: EXEC, effort: 'low' })
+    if (!rep || rep.blocked || rep.exit_code !== 0) return { error: `${where} failed (exit ${rep ? rep.exit_code : 'none'})${rep && rep.note ? `: ${rep.note}` : ''}` }
+    const lines = jsonLines(rep.stdout)
+    const heads = lines.filter(o => 'gp_changed_count' in o)
+    const hd = heads[0]
+    if (heads.length !== 1 || !Number.isInteger(hd.gp_changed_count) || hd.gp_changed_count < 0 || (n !== null && hd.gp_changed_count !== n) ||
+      typeof hd.gp_changed_sum !== 'string' || (sum !== null && hd.gp_changed_sum !== sum) || typeof hd.gp_changed_page_sum !== 'string') {
+      return { error: `${where} has no single gp_changed_count line consistent with the earlier pages` }
+    }
+    n = hd.gp_changed_count
+    sum = hd.gp_changed_sum
+    if (n > CHANGED_PAGE * CHANGED_PAGES_MAX) return { error: `the change has ${n} paths, more than ${CHANGED_PAGE * CHANGED_PAGES_MAX} this step reads back` }
+    const want = Math.min(n, from + CHANGED_PAGE) - from
+    const entries = lines.filter(o => 'gp_changed' in o).map(o => o.gp_changed)
+    if (entries.length !== want || entries.some((e, k) => e === null || typeof e !== 'object' || e.i !== from + k) || !changedList(entries)) {
+      return { error: `${where} holds ${entries.length} entries, not the ${want} numbered entries ${from} to ${from + want - 1}: the relay shortened or rewrote it` }
+    }
+    const page_ = entries.map(e => ({ status: e.status, path: e.path }))
+    if (changedSum(page_) !== hd.gp_changed_page_sum) return { error: `${where}: its entries do not match the checksum git's list gave for them: the relay rewrote it` }
+    got.push(...page_)
+  }
+  if (changedSum(got) !== sum) return { error: `the pages of git's changed list ${base}..${head} do not add up to the checksum of the whole list` }
+  return { changed: got }
+}
 
 async function review(round) {
   const out = `${A.run_dir}/review-${round}`
@@ -883,6 +952,7 @@ async function suiteV2(round) {
   if (!printed || !record || !HEX64.test(printed.record_sha256 || '') || record.exit_code !== printed.exit_code || record.head_before !== reviewedSha || record.head_after !== reviewedSha) {
     return { blocked: true, reason: 'the suite record was not printed for the reviewed commit' + why, report: rep }
   }
+  if (!strList(rep.failures) || !strList(rep.other_failures)) return { blocked: true, reason: 'relay inconsistency: the suite reply did not carry failures and other_failures as lists of strings', report: rep }
   const failures = rep.failures.map(f => f.trim()).filter(Boolean)
   const exit = record.exit_code
   const setupOk = SUITE_M.setup_command === null ? record.setup === null : !!record.setup && record.setup.exit_code === 0 && record.setup.timed_out === false
@@ -904,6 +974,18 @@ for (let round = 1; round <= MAX + 1; round++) {
   const r = await review(round)
   if (!r || r.blocked || r.verdict === 'ERROR' || (r.verdict === 'NEEDS_HUMAN' && !r.confirmed_findings.length && !disagreementOnly(r))) return disclose({ status: 'BLOCKED', stage: 'review', round, review: r, history })
   if (!/^[0-9a-f]{40}$/.test(r.head_sha)) return disclose({ status: 'BLOCKED', stage: 'review', round, reason: 'review did not report a 40-hex head_sha', review: r, history })
+  // An empty list is read back too: a relay may hand back [] for a list too long to carry, and git decides "no change".
+  // A list cut short with no marker, every entry well-formed, is not detected here; completion re-derives the change
+  // from git (design 6.5) and refuses an out-of-scope path there.
+  if (!changedList(r.changed) || !r.changed.length) {
+    log(`round ${round}: the review reply did not carry git's changed list as a non-empty list; reading it from git`)
+    const rb = await changedFromGit(round, r.head_sha)
+    if (rb.error) return disclose({ status: 'BLOCKED', stage: 'review', code: 'E_CHANGED_LIST', round,
+      reason: `the review reply did not carry the changed list ${base}..${r.head_sha} as a list of { status, path }, and reading it back from git failed: ${rb.error}`, review: r, history,
+      ...(C2 ? { plan_identity: PLAN_IDENTITY, test_first: TEST_FIRST, scope: scopeOut() } : {}) })
+    r.changed = rb.changed
+    r.changed_source = 'git readback'
+  }
   if (!r.changed.length) return disclose({ status: 'BLOCKED', stage: 'review', round, reason: `git shows no change between ${base} and ${r.head_sha}`, review: r, history })
   // git's list is authoritative: report what the agents left out, then adopt it.
   const gitPaths = r.changed.map(c => c.path)
@@ -939,6 +1021,7 @@ for (let round = 1; round <= MAX + 1; round++) {
     sec = await security(round)
     lastSec = sec
     if (!sec || sec.blocked || sec.verdict === 'ERROR') return disclose({ status: 'BLOCKED', stage: 'security', round, security: sec, history })
+    if (!gateList(sec.blocking)) return disclose({ status: 'BLOCKED', stage: 'security', round, reason: 'relay inconsistency: the security reply did not carry blocking as a list of findings', security: sec, history })
     // Findings decide, not the self-reported verdict: any blocking finding is a FAIL.
     if (sec.blocking.length) sec.verdict = 'FAIL'
     if (sec.verdict === 'FAIL') log(`security pass failed in round ${round}: ${sec.blocking.length} high/critical`)
@@ -971,6 +1054,7 @@ for (let round = 1; round <= MAX + 1; round++) {
       `completed=true ONLY if the whole suite ran to the end; a crash, timeout, collection/import error or interrupted run is completed=false.\n- ${RULES}`,
       { label: `suite ${round}`, phase: 'Suite', schema: SUITE, effort: 'low' })
     if (!suite || suite.blocked) return disclose({ status: 'BLOCKED', stage: 'suite', suite, history })
+    if (!strList(suite.failures) || !strList(suite.other_failures)) return disclose({ status: 'BLOCKED', stage: 'suite', reason: 'relay inconsistency: the suite reply did not carry failures and other_failures as lists of strings', suite, history })
     lastSuite = suite
     const drift = pinned(suite, reviewedSha)
     if (drift.length) return disclose({ status: 'BLOCKED', stage: 'suite', reason: 'the suite did not run on the clean reviewed commit: ' + drift.join('; '), suite, history })

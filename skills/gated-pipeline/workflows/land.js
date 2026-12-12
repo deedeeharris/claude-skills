@@ -141,8 +141,10 @@ function unreviewed(h) {
   if (!h || !h.head_sha) return ['(head unknown)']
   if (h.head_sha === A.reviewed_sha) return []
   if (!h.reviewed_is_ancestor) return ['(reviewed commit is not an ancestor of the PR head)']
-  const extra = (h.files_after_review || []).filter(f => !statePaths.some(p => f === p || f.startsWith(p.endsWith('/') ? p : p + '/')))
-  return Array.isArray(h.files_after_review) ? extra : ['(files after review not reported)']
+  // A relay that cannot carry a long list hands back a placeholder string or a list with a marker entry: not reported.
+  const files = h.files_after_review
+  if (!Array.isArray(files) || files.some(f => typeof f !== 'string')) return ['(files after review not reported)']
+  return files.filter(f => !statePaths.some(p => f === p || f.startsWith(p.endsWith('/') ? p : p + '/')))
 }
 
 phase('PR')
