@@ -57,6 +57,29 @@ test('a proof for another reviewed commit cannot reach the PR step', async () =>
   assert.ok(calls[0].prompt.includes("node '/skill/scripts/check-completion.js'"));
 });
 
+// A live run stopped on this: the CI agent also read the commit-status endpoint, which its token may not read, got a
+// 403 and reported blocked=true, so land ended BLOCKED although the PR had no check runs and allow_no_ci was set.
+test('land: every CI step reads check runs only and forbids the commit-status endpoint', async () => {
+  const noChecks = { state: 'NONE', failing: [], head_sha: sha, checks_head_sha: '', rerun_done: false };
+  const { result, calls } = await run('land', { ...landArgs, allow_no_ci: true }, [gate, pr, { ...ci, rerun_done: true }, noChecks]);
+  const steps = calls.filter(c => c.options.phase === 'CI');
+  assert.equal(steps.length, 2);
+  for (const { prompt, options } of steps) {
+    assert.ok(prompt.includes('/commits/<head_sha>/check-runs'), options.label);
+    assert.match(prompt, /Check runs are the only source of state/, options.label);
+    assert.match(prompt, /never read commit statuses \(commits\/<sha>\/status or \/statuses\)/, options.label);
+    assert.match(prompt, /NONE if the PR has no check runs/, options.label);
+  }
+  assert.equal(result.status, 'READY_FOR_HUMAN_MERGE');
+});
+
+test('land: a CI step that reports blocked still ends BLOCKED, also with allow_no_ci', async () => {
+  const refused = { state: 'NONE', failing: [], head_sha: sha, checks_head_sha: '', rerun_done: false, blocked: true };
+  const { result } = await run('land', { ...landArgs, allow_no_ci: true }, [gate, pr, refused]);
+  assert.equal(result.status, 'BLOCKED');
+  assert.equal(result.stage, 'ci');
+});
+
 test('a validated completion still follows the existing PR and CI gates', async () => {
   const { result, calls } = await run('land', landArgs, [gate, pr, ci]);
   assert.equal(result.status, 'READY_FOR_HUMAN_MERGE');

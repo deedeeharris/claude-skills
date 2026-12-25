@@ -165,9 +165,10 @@ let ci = null
 for (let attempt = 1; attempt <= 2; attempt++) {
   ci = await agent(
     `Watch the CI checks of PR #${pr.number} in ${A.repo} until they finish, with a HARD limit so the watcher can never outlive this step: timeout ${(A.ci_wait_min || 45) * 60} bash -c over a loop that reads gh api "repos/{owner}/{repo}/commits/<head_sha>/check-runs?per_page=100" every 30 s and stops when no run is queued or in_progress (if the timeout fires, the loop is killed and the state is PENDING). Use the REST API only; gh pr checks uses GraphQL. ` +
+    `Check runs are the only source of state: never read commit statuses (commits/<sha>/status or /statuses). A token often may not read them, and a refusal there would stop this step for something it does not need. ` +
     `Classify each failing check: "flaky" (runner died, timeout, network, a known-flaky test that passed on the base), "real" (a genuine test or build failure), or "unknown". Quote the key log lines (gh api repos/{owner}/{repo}/actions/jobs/<job_id>/logs, the job id from the check run). ` +
     (attempt === 1 ? 'If every failure is flaky, re-run only the failed jobs once (gh api -X POST repos/{owner}/{repo}/actions/runs/<run_id>/rerun-failed-jobs) and set rerun_done=true; do not wait for the re-run here. ' : 'Do not re-run anything. ') +
-    `Return PENDING if checks are still running at the wait limit, NONE if the PR has no checks. ${headNote.replace('<n>', String(pr.number))} head_sha is the PR's CURRENT head at the moment you finish. ` +
+    `Return PENDING if checks are still running at the wait limit, NONE if the PR has no check runs. ${headNote.replace('<n>', String(pr.number))} head_sha is the PR's CURRENT head at the moment you finish. ` +
     `Separately report checks_head_sha = the commit the checks you describe ran on (the headSha of those check runs).\n- ${RULES}`,
     { label: `CI ${attempt}`, phase: 'CI', schema: CI, effort: 'low' })
   if (!ci || ci.blocked) return certified({ status: 'BLOCKED', stage: 'ci', pr, ci })
