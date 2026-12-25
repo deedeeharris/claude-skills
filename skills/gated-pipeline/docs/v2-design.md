@@ -844,7 +844,9 @@ All v1 checks, except that runtime evidence comes from the acceptance ledger (be
 Unchanged gates. With `contract: 2` it passes `--frozen-dir`, `--approvals`,
 `--approvals-sha256` and `--trunk-ref origin/<trunk_branch>` (after `git fetch`) to completion
 revalidation, requires `trunk_qualification` to be non-null in the written proof, and its
-result echoes `cross_family`, `fallback_used` and `allow_no_ci`. On CI_RED (or verify
+result echoes `cross_family`, `fallback_used` and `allow_no_ci`. The CI step reads check runs
+only, never commit statuses (many tokens may not read them), so a commit status posted by an
+outside tool is not seen. On CI_RED (or verify
 HEAD_MOVED) the main session saves the failure log outside the repo and reruns build
 `contract: 2` with the same frozen args, `base_commit == design_commit`, a fresh `run_dir` and
 `ci_failure_log_path`, then verify and land (SKILL.md).
